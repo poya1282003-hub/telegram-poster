@@ -27,11 +27,11 @@
       "settings": {
         "vnext": [
           {
-            "address": "172.64.80.1",
-            "port": 8443,
+            "address": "57.129.25.24",
+            "port": 443,
             "users": [
               {
-                "id": "60441548-b68e-43b2-8191-e3b884be4b3c",
+                "id": "03fcc618-b93d-6796-6aed-8a38c975d581",
                 "security": "auto",
                 "level": 0
               }
@@ -43,9 +43,9 @@
         "network": "ws",
         "security": "tls",
         "wsSettings": {
-          "path": "/lMnsZUN4/",
+          "path": "linkvws",
           "headers": {
-            "Host": "v2ray1.dozapp.xyz"
+            "Host": "pelang.org"
           }
         }
       },
