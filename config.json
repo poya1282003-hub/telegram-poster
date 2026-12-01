@@ -27,11 +27,11 @@
       "settings": {
         "vnext": [
           {
-            "address": "sg-vm.5577472.xyz",
-            "port": 443,
+            "address": "142.171.48.179",
+            "port": 28167,
             "users": [
               {
-                "id": "367d1b1c-65b0-4b6c-a969-6eabc66e5824",
+                "id": "c495c82b-dca0-42df-a91b-a53db34185b8",
                 "security": "auto",
                 "level": 0
               }
@@ -41,11 +41,11 @@
       },
       "streamSettings": {
         "network": "ws",
-        "security": "tls",
+        "security": "",
         "wsSettings": {
-          "path": "/vmess-argo",
+          "path": "/",
           "headers": {
-            "Host": "sg-vm.5577472.xyz"
+            "Host": "gw.alicdn.com"
           }
         }
       },
