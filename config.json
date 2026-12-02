@@ -27,11 +27,11 @@
       "settings": {
         "vnext": [
           {
-            "address": "142.171.48.179",
-            "port": 28167,
+            "address": "172.66.0.1",
+            "port": 443,
             "users": [
               {
-                "id": "c495c82b-dca0-42df-a91b-a53db34185b8",
+                "id": "0cf6d970-3f1d-4aae-a989-92a8f76ae3db",
                 "security": "auto",
                 "level": 0
               }
@@ -41,11 +41,11 @@
       },
       "streamSettings": {
         "network": "ws",
-        "security": "",
+        "security": "tls",
         "wsSettings": {
-          "path": "/",
+          "path": "/ws",
           "headers": {
-            "Host": "gw.alicdn.com"
+            "Host": "vmess.lbw666.dpdns.org"
           }
         }
       },
