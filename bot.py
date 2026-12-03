@@ -7,8 +7,9 @@ from datetime import datetime, timedelta
 import jdatetime
 import urllib.parse
 import re
+import time
 
-print("🤖 شروع ربات - تغییر و تعمیر لینک‌ها در حافظه")
+print("🤖 شروع ربات - تغییر و تعمیر لینک‌ها")
 
 # خواندن تنظیمات
 TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "")
@@ -24,7 +25,8 @@ print("✅ تنظیمات OK")
 try:
     with open('last_line.txt', 'r') as f:
         last_line = int(f.read().strip())
-except:
+except Exception as e:
+    print(f"⚠️ خطا در خواندن last_line.txt: {e}")
     last_line = 0
 
 print(f"📌 آخرین خط ارسال شده: {last_line}")
@@ -33,13 +35,12 @@ print(f"📌 آخرین خط ارسال شده: {last_line}")
 try:
     with open('texts.txt', 'r', encoding='utf-8') as f:
         all_lines = [line.strip() for line in f if line.strip()]
-except FileNotFoundError:
-    print("❌ فایل texts.txt پیدا نشد!")
+except Exception as e:
+    print(f"❌ خطا در خواندن texts.txt: {e}")
     exit(1)
 
 print(f"📄 تعداد کل خطوط: {len(all_lines)}")
 
-# اگر تمام شده
 if last_line >= len(all_lines):
     print("🎉 تمام خطوط ارسال شده‌اند!")
     exit(0)
@@ -55,8 +56,6 @@ if not raw_lines:
     print("❌ هیچ خطی برای ارسال نیست!")
     exit(0)
 
-print(f"📤 دریافت {len(raw_lines)} خط خام...")
-
 # ==================== پرچم‌های چرخشی ====================
 flags = [
     "🇨🇭", "🇺🇸", "🇬🇧", "🇩🇪", "🇨🇦", "🇫🇷", "🇮🇹", "🇯🇵",
@@ -66,28 +65,23 @@ flags = [
     "🇺🇦", "🇮🇱", "🇦🇪", "🇸🇦", "🇿🇦", "🇲🇽", "🇦🇷", "🇨🇱"
 ]
 
-# ==================== اصلاح و تعمیر لینک ====================
 def fix_and_modify_link(original_link, link_number):
     flag_index = link_number % len(flags)
     flag = flags[flag_index]
     new_name = f"{flag}  @v2reyonline ✓هر ۳۰ دقیقه آپدیت"
     encoded_name = urllib.parse.quote(new_name)
 
-    # 1. تعمیر لینک‌های ss:// که اشتباهاً پارامترهای Reality دارند
     if original_link.startswith('ss://'):
         if 'security=reality' in original_link:
             try:
-                # جدا کردن بخش‌های مختلف لینک
                 base_part = original_link.split('?')[0].replace('ss://', '')
                 query_part = original_link.split('?')[1].split('#')[0] if '?' in original_link else ""
                 
-                # استخراج ID و آدرس
                 if '@' in base_part:
                     uuid, address = base_part.split('@', 1)
                 else:
                     return original_link 
 
-                # استخراج پارامترها
                 params = urllib.parse.parse_qs(query_part)
                 sni = params.get('sni', [''])[0]
                 pbk = params.get('pbk', [''])[0]
@@ -98,34 +92,22 @@ def fix_and_modify_link(original_link, link_number):
                 mode = params.get('mode', ['gun'])[0]
                 host = params.get('host', [sni])[0]
 
-                # ساخت لینک استاندارد VLESS
                 vless_url = f"vless://{uuid}@{address}?security=reality&sni={sni}&pbk={pbk}&sid={sid}&fp={fp}&type={type_val}"
-                
-                if service_name:
-                    vless_url += f"&serviceName={service_name}"
-                if mode and type_val == 'grpc':
-                    vless_url += f"&mode={mode}"
-                if host:
-                    vless_url += f"&host={host}"
-                    
+                if service_name: vless_url += f"&serviceName={service_name}"
+                if mode and type_val == 'grpc': vless_url += f"&mode={mode}"
+                if host: vless_url += f"&host={host}"
                 vless_url += f"#{encoded_name}"
-                print(f"   🛠️ لینک ss خراب به vless استاندارد تبدیل شد.")
+                print(f"   🛠️ لینک ss تبدیل به vless شد.")
                 return vless_url
             except Exception as e:
-                print(f"   ❌ خطا در تعمیر لینک ss: {e}")
+                print(f"   ❌ خطا در تعمیر: {e}")
                 return original_link
         else:
-            # لینک ss سالم است، فقط نامش را عوض کن
             base_link = original_link.split('#')[0]
             return f"{base_link}#{encoded_name}"
-
-    # 2. لینک‌های vless و trojan
     elif original_link.startswith(('vless://', 'trojan://')):
         base_link = original_link.split('#')[0]
-        print(f"   🔄 تغییر نام در vless/trojan")
         return f"{base_link}#{encoded_name}"
-    
-    # 3. لینک‌های vmess
     elif original_link.startswith('vmess://'):
         try:
             base64_str = original_link.replace('vmess://', '')
@@ -133,35 +115,17 @@ def fix_and_modify_link(original_link, link_number):
             config = json.loads(decoded)
             config['ps'] = new_name
             new_json = json.dumps(config, separators=(',', ':'))
-            new_base64 = base64.b64encode(new_json.encode()).decode()
-            print(f"   🔄 تغییر نام در vmess")
-            return f"vmess://{new_base64}"
+            return f"vmess://{base64.b64encode(new_json.encode()).decode()}"
         except:
-            print(f"   ❌ خطا در پردازش vmess")
             return original_link
-    
-    # 4. سایر لینک‌ها
     else:
-        print(f"   ⚠️ نوع لینک ناشناخته")
         return original_link
 
-# ==================== پردازش و ارسال ====================
+# ==================== پردازش ====================
 lines_to_send = []
-print("\n🔧 در حال پردازش لینک‌ها:")
 for i, original_link in enumerate(raw_lines):
-    print(f"\nلینک {i+1}: {original_link[:50]}...")
-    
     modified_link = fix_and_modify_link(original_link, last_line + i)
     lines_to_send.append(modified_link)
-    
-    if modified_link.startswith('vless://') and original_link.startswith('ss://'):
-        print(f"   📱 تبدیل شد به VLESS و در V2Ray کار خواهد کرد.")
-    elif '#' in modified_link:
-        try:
-            name_part = modified_link.split('#', 1)[1]
-            print(f"   📱 در V2Ray: {urllib.parse.unquote(name_part)}")
-        except:
-            pass
 
 # ساخت پیام
 post_number = (last_line // 3) + 1
@@ -172,19 +136,12 @@ shamsi_date = jdatetime.datetime.fromgregorian(
     hour=iran_time.hour, minute=iran_time.minute
 )
 
-animated_emojis = ["🎯", "🚀", "⚡", "🔑", "🌊", "✨", "🎉", "🔥", "💫", "🌟"]
-static_emojis = ["🕐", "🕑", "🕒", "🕓", "🕔", "🕕", "🕖", "🕗", "🕘", "🕙"]
-
-main_emoji = animated_emojis[post_number % len(animated_emojis)]
-hour_index = shamsi_date.hour % 12
-time_emoji = static_emojis[hour_index]
-
-message = f"{main_emoji}<b> post #{post_number}</b>  {time_emoji}<b>{shamsi_date.strftime('%H:%M')}</b>  📅<b>{shamsi_date.strftime('%Y/%m/%d')}</b>\n\n"
+message = f"🎯<b> post #{post_number}</b>  🕐<b>{shamsi_date.strftime('%H:%M')}</b>  📅<b>{shamsi_date.strftime('%Y/%m/%d')}</b>\n\n"
 message += f"<pre>{chr(10).join(lines_to_send)}</pre>\n\n"
 message += "🔄 هر ۳۰ دقیقه پست جدید\n\n"
 message += "@V2REYONLINE"
 
-# ارسال به تلگرام
+# ==================== ارسال با سیستم تلاش مجدد ====================
 url = f"https://api.telegram.org/bot{TOKEN}/sendMessage"
 payload = {
     'chat_id': CHANNEL,
@@ -193,19 +150,29 @@ payload = {
     'disable_web_page_preview': True,
 }
 
-try:
-    response = requests.post(url, json=payload, timeout=10)
-    result = response.json()
-    
-    if result.get('ok'):
-        new_last = last_line + len(lines_to_send)
-        with open('last_line.txt', 'w') as f:
-            f.write(str(new_last))
+max_retries = 3
+for attempt in range(max_retries):
+    try:
+        print(f"📤 تلاش {attempt + 1} برای ارسال به تلگرام...")
+        # افزایش تایم‌اوت به ۳۰ ثانیه
+        response = requests.post(url, json=payload, timeout=30)
+        result = response.json()
         
-        print(f"\n✅ پست #{post_number} با موفقیت ارسال شد.")
-        print(f"📍 موقعیت جدید: {new_last}")
-    else:
-        print(f"❌ خطای تلگرام: {result.get('description')}")
-        
-except Exception as e:
-    print(f"❌ مشکل اتصال به تلگرام: {e}")
+        if result.get('ok'):
+            new_last = last_line + len(lines_to_send)
+            with open('last_line.txt', 'w') as f:
+                f.write(str(new_last))
+            
+            print(f"✅ پست #{post_number} با موفقیت ارسال شد.")
+            print(f"📍 موقعیت جدید: {new_last}")
+            break  # خروج از حلقه تلاش
+        else:
+            print(f"❌ خطای تلگرام: {result.get('description')}")
+            break # اگر خطای منطقی بود (مثل ادمین نبودن)، تلاش مجدد بی‌فایده است
+    except requests.exceptions.RequestException as e:
+        print(f"⚠️ تلاش {attempt + 1} شکست خورد (خطای شبکه): {e}")
+        if attempt < max_retries - 1:
+            print("⏳ ۵ ثانیه صبر و تلاش مجدد...")
+            time.sleep(5)
+        else:
+            print("❌ هر ۳ تلاش شکست خورد. سرورهای گیت‌هاب به تلگرام دسترسی ندارند.")
