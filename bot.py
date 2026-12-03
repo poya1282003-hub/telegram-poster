@@ -6,8 +6,9 @@ import json
 from datetime import datetime, timedelta
 import jdatetime
 import urllib.parse
+import re
 
-print("🤖 شروع ربات - تغییر لینک‌ها در حافظه")
+print("🤖 شروع ربات - تغییر و تعمیر لینک‌ها در حافظه")
 
 # خواندن تنظیمات
 TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "")
@@ -65,122 +66,130 @@ flags = [
     "🇺🇦", "🇮🇱", "🇦🇪", "🇸🇦", "🇿🇦", "🇲🇽", "🇦🇷", "🇨🇱"
 ]
 
-# ==================== اصلاح لینک در حافظه ====================
-def modify_link_in_memory(original_link, link_number):
+# ==================== اصلاح و تعمیر لینک ====================
+def fix_and_modify_link(original_link, link_number):
     """
-    لینک را در حافظه تغییر می‌دهد (بدون ذخیره در فایل)
+    لینک‌های خراب را تعمیر و نام آن‌ها را تغییر می‌دهد.
     """
-    # انتخاب پرچم
     flag_index = link_number % len(flags)
     flag = flags[flag_index]
-    
-    # نام جدید
     new_name = f"{flag}  @v2reyonline ✓هر ۳۰ دقیقه آپدیت"
-    
-    # 🔴 ۱. اگر لینک vless یا trojan است (بیشتر لینک‌های شما)
-    if original_link.startswith(('vless://', 'trojan://', 'ss://')):
-        if '#' in original_link:
-            # لینک دارای نام است → نام را تغییر بده
-            parts = original_link.split('#', 1)
-            base_link = parts[0]
-            new_link = f"{base_link}#{urllib.parse.quote(new_name)}"
-            print(f"   🔄 تغییر نام در vless/trojan")
+    encoded_name = urllib.parse.quote(new_name)
+
+    # 1. تعمیر لینک‌های ss:// که اشتباهاً پارامترهای Reality دارند
+    if original_link.startswith('ss://'):
+        if 'security=reality' in original_link:
+            try:
+                # جدا کردن بخش‌های مختلف لینک
+                base_part = original_link.split('?')[0].replace('ss://', '')
+                query_part = original_link.split('?')[1].split('#')[0] if '?' in original_link else ""
+                
+                # استخراج ID و آدرس
+                if '@' in base_part:
+                    uuid, address = base_part.split('@', 1)
+                else:
+                    # اگر فرمت Base64 قدیمی باشد (نادر است)
+                    return original_link 
+
+                # استخراج پارامترها
+                params = urllib.parse.parse_qs(query_part)
+                sni = params.get('sni', [''])[0]
+                pbk = params.get('pbk', [''])[0]
+                sid = params.get('sid', [''])[0]
+                fp = params.get('fp', ['firefox'])[0]
+                type_val = params.get('type', ['grpc'])[0]
+                service_name = params.get('serviceName', [''])[0]
+                mode = params.get('mode', ['gun'])[0]
+                host = params.get('host', [sni])[0]
+
+                # ساخت لینک استاندارد VLESS
+                vless_url = f"vless://{uuid}@{address}?security=reality&sni={sni}&pbk={pbk}&sid={sid}&fp={fp}&type={type_val}"
+                
+                if service_name:
+                    vless_url += f"&serviceName={service_name}"
+                if mode and type_val == 'grpc':
+                    vless_url += f"&mode={mode}"
+                if host:
+                    vless_url += f"&host={host}"
+                    
+                vless_url += f"#{encoded_name}"
+                print(f"   🛠️ لینک ss خراب به vless استاندارد تبدیل شد.")
+                return vless_url
+            except Exception as e:
+                print(f"   ❌ خطا در تعمیر لینک ss: {e}")
+                return original_link
         else:
-            # لینک بدون نام است → نام اضافه کن
-            new_link = f"{original_link}#{urllib.parse.quote(new_name)}"
-            print(f"   ➕ اضافه کردن نام به vless/trojan")
-        
-        return new_link
+            # لینک ss سالم است، فقط نامش را عوض کن
+            base_link = original_link.split('#')[0]
+            return f"{base_link}#{encoded_name}"
+
+    # 2. لینک‌های vless و trojan
+    elif original_link.startswith(('vless://', 'trojan://')):
+        base_link = original_link.split('#')[0]
+        print(f"   🔄 تغییر نام در vless/trojan")
+        return f"{base_link}#{encoded_name}"
     
-    # 🔴 ۲. اگر لینک vmess است
+    # 3. لینک‌های vmess
     elif original_link.startswith('vmess://'):
         try:
             base64_str = original_link.replace('vmess://', '')
             decoded = base64.b64decode(base64_str).decode('utf-8')
             config = json.loads(decoded)
-            
-            # تغییر فیلد ps
-            old_name = config.get('ps', 'بدون نام')
             config['ps'] = new_name
-            
             new_json = json.dumps(config, separators=(',', ':'))
             new_base64 = base64.b64encode(new_json.encode()).decode()
-            new_link = f"vmess://{new_base64}"
-            
-            print(f"   🔄 تغییر vmess: '{old_name[:20]}...' → '{new_name}'")
-            return new_link
-            
+            print(f"   🔄 تغییر نام در vmess")
+            return f"vmess://{new_base64}"
         except:
             print(f"   ❌ خطا در پردازش vmess")
             return original_link
     
-    # 🔴 ۳. سایر لینک‌ها
+    # 4. سایر لینک‌ها
     else:
         print(f"   ⚠️ نوع لینک ناشناخته")
         return original_link
 
-# اصلاح همه لینک‌ها در حافظه
+# ==================== پردازش و ارسال ====================
 lines_to_send = []
-print("\n🔧 در حال تغییر لینک‌ها:")
+print("\n🔧 در حال پردازش لینک‌ها:")
 for i, original_link in enumerate(raw_lines):
-    print(f"\nلینک {i+1}:")
-    print(f"   اصلی: {original_link[:60]}...")
+    print(f"\nلینک {i+1}: {original_link[:50]}...")
     
-    modified_link = modify_link_in_memory(original_link, last_line + i)
+    modified_link = fix_and_modify_link(original_link, last_line + i)
     lines_to_send.append(modified_link)
     
-    # نمایش نام جدید
-    if '#' in modified_link:
+    # نمایش خروجی برای دیباگ
+    if modified_link.startswith('vless://') and original_link.startswith('ss://'):
+        print(f"   📱 تبدیل شد به VLESS و در V2Ray کار خواهد کرد.")
+    elif '#' in modified_link:
         try:
             name_part = modified_link.split('#', 1)[1]
-            decoded_name = urllib.parse.unquote(name_part)
-            print(f"   📱 در V2Ray نمایش داده می‌شود: {decoded_name}")
+            print(f"   📱 در V2Ray: {urllib.parse.unquote(name_part)}")
         except:
-            print(f"   📱 نام encode شده: {name_part[:30]}...")
-    elif modified_link.startswith('vmess://'):
-        print(f"   📱 vmess - نام در فیلد ps تغییر یافت")
+            pass
 
-# ==================== ساخت پیام ====================
+# ساخت پیام
 post_number = (last_line // 3) + 1
-
-# زمان ایران
 utc_now = datetime.utcnow()
 iran_time = utc_now + timedelta(hours=3, minutes=30)
-
-# تاریخ شمسی
 shamsi_date = jdatetime.datetime.fromgregorian(
-    year=iran_time.year,
-    month=iran_time.month,
-    day=iran_time.day,
-    hour=iran_time.hour,
-    minute=iran_time.minute
+    year=iran_time.year, month=iran_time.month, day=iran_time.day,
+    hour=iran_time.hour, minute=iran_time.minute
 )
 
-# ایموجی‌ها
 animated_emojis = ["🎯", "🚀", "⚡", "🔑", "🌊", "✨", "🎉", "🔥", "💫", "🌟"]
 static_emojis = ["🕐", "🕑", "🕒", "🕓", "🕔", "🕕", "🕖", "🕗", "🕘", "🕙"]
 
-# انتخاب ایموجی
 main_emoji = animated_emojis[post_number % len(animated_emojis)]
 hour_index = shamsi_date.hour % 12
 time_emoji = static_emojis[hour_index]
 
-# تاریخ و زمان شمسی
-date_str = shamsi_date.strftime("%Y/%m/%d")
-time_str = shamsi_date.strftime("%H:%M")
-
-# ساخت پیام
-message = f"{main_emoji}<b> post #{post_number}</b>  {time_emoji}<b>{time_str}</b>  📅<b>{date_str}</b>\n\n"
-
-# 🔴 ارسال لینک‌های تغییر یافته (نه لینک‌های اصلی)
-all_lines_text = "\n".join(lines_to_send)
-message += f"<pre>{all_lines_text}</pre>\n\n"
-
-# خط پایین
+message = f"{main_emoji}<b> post #{post_number}</b>  {time_emoji}<b>{shamsi_date.strftime('%H:%M')}</b>  📅<b>{shamsi_date.strftime('%Y/%m/%d')}</b>\n\n"
+message += f"<pre>{chr(10).join(lines_to_send)}</pre>\n\n"
 message += "🔄 هر ۳۰ دقیقه پست جدید\n\n"
 message += "@V2REYONLINE"
 
-# ==================== ارسال ====================
+# ارسال به تلگرام
 url = f"https://api.telegram.org/bot{TOKEN}/sendMessage"
 payload = {
     'chat_id': CHANNEL,
@@ -194,37 +203,14 @@ try:
     result = response.json()
     
     if result.get('ok'):
-        # آپدیت موقعیت
         new_last = last_line + len(lines_to_send)
         with open('last_line.txt', 'w') as f:
             f.write(str(new_last))
         
-        print(f"\n✅ پست #{post_number} ارسال شد")
+        print(f"\n✅ پست #{post_number} با موفقیت ارسال شد.")
         print(f"📍 موقعیت جدید: {new_last}")
-        
-        print("\n📋 خلاصه تغییرات:")
-        print("=" * 50)
-        for i, (original, modified) in enumerate(zip(raw_lines, lines_to_send), 1):
-            print(f"\nلینک {i}:")
-            print(f"قبل: {original[:50]}...")
-            print(f"بعد: {modified[:50]}...")
-            
-            # استخراج نام برای نمایش
-            if modified != original:
-                if '#' in modified:
-                    name_part = modified.split('#', 1)[1]
-                    try:
-                        name = urllib.parse.unquote(name_part)
-                        print(f"✅ در V2Ray: {name}")
-                    except:
-                        print(f"✅ تغییر یافت (encode شده)")
-                else:
-                    print(f"✅ تغییر یافت")
-            else:
-                print(f"⚠️ بدون تغییر")
-        
     else:
-        print(f"❌ خطا: {result.get('description')}")
+        print(f"❌ خطای تلگرام: {result.get('description')}")
         
 except Exception as e:
-    print(f"❌ مشکل اتصال: {e}")
+    print(f"❌ مشکل اتصال به تلگرام: {e}")
