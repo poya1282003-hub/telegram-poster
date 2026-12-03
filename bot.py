@@ -68,9 +68,6 @@ flags = [
 
 # ==================== اصلاح و تعمیر لینک ====================
 def fix_and_modify_link(original_link, link_number):
-    """
-    لینک‌های خراب را تعمیر و نام آن‌ها را تغییر می‌دهد.
-    """
     flag_index = link_number % len(flags)
     flag = flags[flag_index]
     new_name = f"{flag}  @v2reyonline ✓هر ۳۰ دقیقه آپدیت"
@@ -88,7 +85,6 @@ def fix_and_modify_link(original_link, link_number):
                 if '@' in base_part:
                     uuid, address = base_part.split('@', 1)
                 else:
-                    # اگر فرمت Base64 قدیمی باشد (نادر است)
                     return original_link 
 
                 # استخراج پارامترها
@@ -158,7 +154,6 @@ for i, original_link in enumerate(raw_lines):
     modified_link = fix_and_modify_link(original_link, last_line + i)
     lines_to_send.append(modified_link)
     
-    # نمایش خروجی برای دیباگ
     if modified_link.startswith('vless://') and original_link.startswith('ss://'):
         print(f"   📱 تبدیل شد به VLESS و در V2Ray کار خواهد کرد.")
     elif '#' in modified_link:
