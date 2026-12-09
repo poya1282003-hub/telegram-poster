@@ -27,11 +27,11 @@
       "settings": {
         "vnext": [
           {
-            "address": "v53.emfast.top",
-            "port": 8881,
+            "address": "172.104.240.130",
+            "port": 8080,
             "users": [
               {
-                "id": "afb659e0-ffab-471e-b682-696f8c5b3c47",
+                "id": "1100b632-d82f-4427-ae6b-608cbeb48d46",
                 "security": "auto",
                 "level": 0
               }
@@ -43,9 +43,9 @@
         "network": "ws",
         "security": "",
         "wsSettings": {
-          "path": "/",
+          "path": "/vmess",
           "headers": {
-            "Host": "pull.free.video.10010.com"
+            "Host": "vlesse.fsonwon.tech"
           }
         }
       },
