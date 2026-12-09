@@ -27,11 +27,11 @@
       "settings": {
         "vnext": [
           {
-            "address": "172.104.240.130",
-            "port": 8080,
+            "address": "132.145.80.230",
+            "port": 80,
             "users": [
               {
-                "id": "1100b632-d82f-4427-ae6b-608cbeb48d46",
+                "id": "5155860e-d07d-46c3-9128-3afbd84626c7",
                 "security": "auto",
                 "level": 0
               }
@@ -43,9 +43,9 @@
         "network": "ws",
         "security": "",
         "wsSettings": {
-          "path": "/vmess",
+          "path": "/cctv13.m3u8",
           "headers": {
-            "Host": "vlesse.fsonwon.tech"
+            "Host": "kr02.a0a.xyz"
           }
         }
       },
