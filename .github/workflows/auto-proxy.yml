@@ -1,4 +1,4 @@
-name: Auto Update Every 2h and Send 3 Per Post Every 1h
+name: Auto Update Every 2h and Send Up To 20 Per Post Every 1h
 
 on:
   schedule:
@@ -45,7 +45,7 @@ jobs:
           CONNECT_TIMEOUT: "4.0"
           MAX_PING_MS: "3500"
           MAX_XRAY_CANDIDATES: "500"
-          MAX_SAVED_CONFIGS: "60"
+          MAX_SAVED_CONFIGS: "100"
           STRICT_XRAY: "true"
           SOCKET_FALLBACK: "true"
         run: |
@@ -53,16 +53,17 @@ jobs:
           if [ "${{ github.event_name }}" = "workflow_dispatch" ] || [ $((10#$HOUR_NUM % 2)) -eq 0 ]; then
             python update_and_build.py
           else
-            echo "Odd hour ($HOUR_NUM UTC): keeping existing texts.txt for next 3-config post"
+            echo "Odd hour ($HOUR_NUM UTC): keeping existing texts.txt for remaining configs"
           fi
 
-      - name: Send 3 configs per post to @v2reyonline without duplicates
+      - name: Send up to 20 configs per post to @v2reyonline without duplicates
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHANNEL_ID: ${{ secrets.TELEGRAM_CHANNEL_ID }}
           CONFIG_FILE: texts.txt
           STATE_FILE: last_line.txt
-          MAX_LINES: "3"
+          MAX_LINES: "20"
+          MAX_CHAR_LIMIT: "4096"
           LOOP_CONFIGS: "false"
           POST_NAME: "@v2reyonline"
           UPDATE_TEXT: "✓ هر 2 ساعت یکبار آپدیت"
