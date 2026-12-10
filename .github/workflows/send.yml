@@ -1,29 +1,16 @@
-name: "Send Telegram Message"
+name: Manual Send Only
 
 on:
-  schedule:
-    - cron: "5,35 * * * *"
   workflow_dispatch:
 
-permissions:
-  contents: write
-
-concurrency:
-  group: telegram-sender
-  cancel-in-progress: false
-
 jobs:
-  send:
+  manual-send:
     runs-on: ubuntu-latest
-
     steps:
-      - name: Checkout
+      - name: Checkout repository
         uses: actions/checkout@v4
-        with:
-          token: ${{ secrets.GITHUB_TOKEN }}
-          fetch-depth: 0
 
-      - name: Setup Python
+      - name: Set up Python
         uses: actions/setup-python@v5
         with:
           python-version: "3.10"
@@ -33,24 +20,42 @@ jobs:
           python -m pip install --upgrade pip
           pip install requests jdatetime
 
-      - name: Run bot
+      - name: Send from texts.txt to @v2reyonline
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHANNEL_ID: ${{ secrets.TELEGRAM_CHANNEL_ID }}
-        run: python bot.py
-
-      - name: Commit and push changes
         run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
+          python - << 'EOF'
+          import os, requests
+          from datetime import datetime, timezone, timedelta
+          import jdatetime
 
-          git add last_line.txt
+          token = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
+          chat_id = os.environ.get("TELEGRAM_CHANNEL_ID", "").strip()
+          if not token or not chat_id or not os.path.exists("texts.txt"):
+              raise SystemExit(0)
 
-          if ! git diff --cached --quiet; then
-            git commit -m "Update last_line $(date '+%Y-%m-%d %H:%M')"
-            git pull --rebase --autostash origin main
-            git push
-            echo "Changes pushed successfully"
-          else
-            echo "No changes to commit"
-          fi
+          with open("texts.txt", "r", encoding="utf-8") as f:
+              configs = [line.strip() for line in f if line.strip()]
+          if not configs:
+              raise SystemExit(0)
+
+          tehran = datetime.now(timezone.utc) + timedelta(hours=3, minutes=30)
+          hhmm = tehran.strftime("%H:%M")
+          jdate = jdatetime.date.fromgregorian(year=tehran.year, month=tehran.month, day=tehran.day).strftime("%Y/%m/%d")
+          sample = "\n".join(configs[:20])
+          msg = (
+              f"آبدیت پروکسی هر 2 ساعت یکبار\n"
+              f"post #manual  {hhmm}  {jdate}\n\n"
+              f"{sample}\n\n"
+              f"⚡ Fresh configs drop every 2 hours — stay tuned!\n"
+              f"📦 Configs: {len(configs)}\n"
+              f"⏱ هر 2 ساعت یکبار\n"
+              f"📢 @v2reyonline"
+          )
+          requests.post(
+              f"https://api.telegram.org/bot{token}/sendMessage",
+              json={"chat_id": chat_id, "text": msg[:4000], "disable_web_page_preview": True},
+              timeout=25,
+          )
+          EOF
