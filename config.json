@@ -32,7 +32,6 @@
             "users": [
               {
                 "id": "bd67fcd2-ec34-40a6-aac6-67731f2d7011",
-                "alterId": 0,
                 "security": "auto",
                 "level": 0
               }
@@ -44,8 +43,8 @@
         "network": "ws",
         "security": "tls",
         "tlsSettings": {
-          "serverName": "matrix.phonicsindia.mobi",
-          "allowInsecure": false
+          "allowInsecure": true,
+          "serverName": "matrix.phonicsindia.mobi"
         },
         "wsSettings": {
           "path": "/",
@@ -63,17 +62,11 @@
     }
   ],
   "routing": {
-    "domainStrategy": "AsIs",
     "rules": [
       {
         "type": "field",
         "ip": [
-          "127.0.0.1/8",
-          "10.0.0.0/8",
-          "172.16.0.0/12",
-          "192.168.0.0/16",
-          "::1/128",
-          "fc00::/7"
+          "geoip:private"
         ],
         "outboundTag": "direct"
       },
