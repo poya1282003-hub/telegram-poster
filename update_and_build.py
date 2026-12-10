@@ -103,4 +103,4 @@ def try_decode_base64_blob(text: str) -> str:
     return ""
 
 
-def fetch_proxies_from_source(url
+def fetch_proxies_from_source(url):
