@@ -1,66 +1,9 @@
-name: Auto Update Every 2h and Send Every 1h (Manual Ready)
-
-on:
-  schedule:
-    - cron: "0 * * * *"
-  workflow_dispatch:
-
-concurrency:
-  group: proxy-2h-send-1h-${{ github.ref }}
-  cancel-in-progress: false
-
-permissions:
-  contents: write
-
-jobs:
-  run-pipeline:
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Set up Python
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.10"
-
-      - name: Install dependencies
-        run: |
-          python -m pip install --upgrade pip
-          pip install requests jdatetime
-
-      - name: Install Xray-core
-        run: |
-          curl -sSL -o /tmp/xray.zip https://github.com/XTLS/Xray-core/releases/latest/download/Xray-linux-64.zip
-          unzip -o /tmp/xray.zip xray -d /tmp/xray_bin
-          sudo mv /tmp/xray_bin/xray /usr/local/bin/xray
-          sudo chmod +x /usr/local/bin/xray
-          xray version
-
-      - name: Update configs every 2 hours (and on manual run)
-        env:
-          OUTPUT_FILE: texts.txt
-          CHANNEL_TAG: "@v2reyonline"
-          TEST_WORKERS: "35"
-          CONNECT_TIMEOUT: "4.0"
-          MAX_PING_MS: "3500"
-          MAX_XRAY_CANDIDATES: "500"
-          MAX_SAVED_CONFIGS: "100"
-          STRICT_XRAY: "true"
-          SOCKET_FALLBACK: "true"
-        run: |
-          HOUR_NUM=$(date -u +%H)
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ] || [ $((10#$HOUR_NUM % 2)) -eq 0 ]; then
-            python update_and_build.py
-            echo "0" > last_line.txt
-          else
-            echo "Odd hour ($HOUR_NUM UTC): keeping existing texts.txt for next batch"
-          fi
-
-      - name: Send hourly batch to @v2reyonline
+- name: Send hourly batch to @v2reyonline (capped cleanly)
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHANNEL_ID: ${{ secrets.TELEGRAM_CHANNEL_ID }}
+          MAX_CONFIGS_PER_POST: "20"
+          MAX_TOTAL_CONFIGS: "50"
         run: |
           python - << 'EOF'
           import os, time, hashlib, requests
@@ -69,6 +12,9 @@ jobs:
 
           token = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
           chat_id = os.environ.get("TELEGRAM_CHANNEL_ID", "").strip()
+          per_post_cap = max(1, int(os.environ.get("MAX_CONFIGS_PER_POST", "20")))
+          total_cap = max(1, int(os.environ.get("MAX_TOTAL_CONFIGS", "50")))
+
           if not token or not chat_id:
               print("TELEGRAM_BOT_TOKEN or TELEGRAM_CHANNEL_ID not set; skipping Telegram send.")
               raise SystemExit(0)
@@ -78,7 +24,7 @@ jobs:
               raise SystemExit(0)
 
           with open("texts.txt", "r", encoding="utf-8") as f:
-              configs = [line.strip() for line in f if line.strip()]
+              configs = [line.strip() for line in f if line.strip()][:total_cap]
 
           total = len(configs)
           if total == 0:
@@ -100,79 +46,59 @@ jobs:
                   post_num = 2
 
           if offset >= total:
-              print(f"All {total} configs in current cycle already sent; waiting for next 2h update.")
+              print(f"All {total} configs in current cycle already sent; waiting for next update.")
               raise SystemExit(0)
 
-          batch_size = 50
-          batch = configs[offset : offset + batch_size]
-          if not batch:
+          candidate_batch = configs[offset : offset + per_post_cap]
+          if not candidate_batch:
               raise SystemExit(0)
 
           tehran = datetime.now(timezone.utc) + timedelta(hours=3, minutes=30)
           hhmm = tehran.strftime("%H:%M")
           jdate = jdatetime.date.fromgregorian(year=tehran.year, month=tehran.month, day=tehran.day).strftime("%Y/%m/%d")
 
-          max_chars = 3950
-          chunks = []
-          cur = []
-          cur_len = 0
-          for cfg in batch:
-              add = len(cfg) + 1
-              if cur and (cur_len + add + 320) > max_chars:
-                  chunks.append(cur)
-                  cur = []
-                  cur_len = 0
-              cur.append(cfg)
-              cur_len += add
-          if cur:
-              chunks.append(cur)
-
-          all_ok = True
-          for idx, ch in enumerate(chunks, start=1):
-              code_block = "```\n" + "\n".join(ch) + "\n```"
-              msg = (
+          max_chars = 3900
+          chosen = []
+          for cfg in candidate_batch:
+              trial = chosen + [cfg]
+              trial_msg = (
                   f"آبدیت پروکسی هر 2 ساعت یکبار\n"
                   f"🎯 post #{post_num}  🕒 {hhmm}  📅 {jdate}\n\n"
-                  f"{code_block}\n\n"
+                  f"```\n" + "\n".join(trial) + "\n```\n\n"
                   f"⚡ Fresh configs drop every 2 hours — stay tuned!\n"
-                  f"📦 Configs: {len(ch)}\n"
+                  f"📦 Configs: {len(trial)}\n"
                   f"📢 @v2reyonline"
               )
-              r = requests.post(
-                  f"https://api.telegram.org/bot{token}/sendMessage",
-                  json={
-                      "chat_id": chat_id,
-                      "text": msg,
-                      "parse_mode": "Markdown",
-                      "disable_web_page_preview": True,
-                  },
-                  timeout=25,
-              )
-              if r.status_code == 200 and r.json().get("ok"):
-                  print(f"Sent chunk {idx}/{len(chunks)} ({len(ch)} configs).")
+              if len(trial_msg) <= max_chars or not chosen:
+                  chosen = trial
               else:
-                  print(f"Telegram error: {r.status_code} {r.text[:200]}")
-                  all_ok = False
                   break
-              time.sleep(1.0)
 
-          if all_ok:
-              new_offset = offset + len(batch)
+          msg = (
+              f"آبدیت پروکسی هر 2 ساعت یکبار\n"
+              f"🎯 post #{post_num}  🕒 {hhmm}  📅 {jdate}\n\n"
+              f"```\n" + "\n".join(chosen) + "\n```\n\n"
+              f"⚡ Fresh configs drop every 2 hours — stay tuned!\n"
+              f"📦 Configs: {len(chosen)}\n"
+              f"📢 @v2reyonline"
+          )
+
+          r = requests.post(
+              f"https://api.telegram.org/bot{token}/sendMessage",
+              json={
+                  "chat_id": chat_id,
+                  "text": msg,
+                  "parse_mode": "Markdown",
+                  "disable_web_page_preview": True,
+              },
+              timeout=25,
+          )
+          print("TG status:", r.status_code, "response:", r.text[:250])
+          if r.status_code == 200 and r.json().get("ok"):
+              new_offset = offset + len(chosen)
               with open("last_line.txt", "w", encoding="utf-8") as f:
                   f.write(f"{list_sig}|{new_offset}|{post_num}")
-              print(f"Updated last_line.txt -> offset={new_offset}/{total}, post=#{post_num}")
+              print(f"Sent {len(chosen)} configs; offset={new_offset}/{total}, post=#{post_num}")
+          else:
+              raise SystemExit(1)
           EOF
-
-      - name: Commit and push updated files
-        run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add texts.txt last_line.txt
-          if git diff --staged --quiet; then
-            echo "No changes to commit"
-          else
-            git commit -m "Auto update @v2reyonline $(date -u +'%Y-%m-%d %H:%M UTC')"
-            git fetch origin main
-            git rebase -X ours origin/main || git rebase --abort
-            git push origin main
-          fi
