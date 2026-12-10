@@ -1,4 +1,4 @@
-name: Hourly Auto Update and Post to Telegram
+name: Every 2h Update and Hourly Batch Send
 
 on:
   schedule:
@@ -6,14 +6,14 @@ on:
   workflow_dispatch:
 
 concurrency:
-  group: hourly-proxy-telegram-${{ github.ref }}
+  group: proxy-2h-send-1h-${{ github.ref }}
   cancel-in-progress: false
 
 permissions:
   contents: write
 
 jobs:
-  update-and-post:
+  run-pipeline:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -37,39 +37,139 @@ jobs:
           sudo chmod +x /usr/local/bin/xray
           xray version
 
-      - name: Update and filter proxies
+      - name: Update configs every 2 hours
         env:
           OUTPUT_FILE: texts.txt
-          CHANNEL_TAG: "@YourChannelUsername"
+          CHANNEL_TAG: "@v2reyonline"
           TEST_WORKERS: "35"
           CONNECT_TIMEOUT: "4.0"
           MAX_PING_MS: "3500"
           MAX_XRAY_CANDIDATES: "500"
-          MAX_SAVED_CONFIGS: "60"
+          MAX_SAVED_CONFIGS: "100"
           STRICT_XRAY: "true"
           SOCKET_FALLBACK: "true"
-        run: python update_and_build.py
+        run: |
+          HOUR_NUM=$(date -u +%H)
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ] || [ $((10#$HOUR_NUM % 2)) -eq 0 ]; then
+            python update_and_build.py
+            echo "0" > last_line.txt
+          else
+            echo "Odd hour ($HOUR_NUM UTC): keeping existing texts.txt for next batch"
+          fi
 
-      - name: Commit and push updated texts.txt
+      - name: Send hourly batch to @v2reyonline without duplicates
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHANNEL_ID: ${{ secrets.TELEGRAM_CHANNEL_ID }}
+        run: |
+          python - << 'EOF'
+          import os, time, hashlib, requests
+          from datetime import datetime, timezone, timedelta
+          import jdatetime
+
+          token = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
+          chat_id = os.environ.get("TELEGRAM_CHANNEL_ID", "").strip()
+          if not token or not chat_id:
+              print("TELEGRAM_BOT_TOKEN or TELEGRAM_CHANNEL_ID not set; skipping Telegram send.")
+              raise SystemExit(0)
+
+          if not os.path.exists("texts.txt"):
+              print("texts.txt not found.")
+              raise SystemExit(0)
+
+          with open("texts.txt", "r", encoding="utf-8") as f:
+              configs = [line.strip() for line in f if line.strip()]
+
+          total = len(configs)
+          if total == 0:
+              print("texts.txt is empty.")
+              raise SystemExit(0)
+
+          list_sig = hashlib.sha256("\n".join(configs).encode("utf-8")).hexdigest()[:16]
+          offset = 0
+          prev_sig = ""
+          post_num = 1
+
+          if os.path.exists("last_line.txt"):
+              with open("last_line.txt", "r", encoding="utf-8") as f:
+                  parts = f.read().strip().split("|")
+              if len(parts) >= 3 and parts[0] == list_sig:
+                  offset = int(parts[1]) if parts[1].isdigit() else 0
+                  post_num = (int(parts[2]) if parts[2].isdigit() else 0) + 1
+              elif len(parts) == 1 and parts[0].isdigit():
+                  offset = int(parts[0])
+                  post_num = 2
+
+          if offset >= total:
+              print(f"All {total} configs in current cycle already sent; waiting for next 2h update.")
+              raise SystemExit(0)
+
+          batch_size = 50
+          batch = configs[offset : offset + batch_size]
+          if not batch:
+              raise SystemExit(0)
+
+          tehran = datetime.now(timezone.utc) + timedelta(hours=3, minutes=30)
+          hhmm = tehran.strftime("%H:%M")
+          jdate = jdatetime.date.fromgregorian(year=tehran.year, month=tehran.month, day=tehran.day).strftime("%Y/%m/%d")
+
+          max_chars = 3950
+          chunks = []
+          cur = []
+          cur_len = 0
+          for cfg in batch:
+              add = len(cfg) + 1
+              if cur and (cur_len + add + 350) > max_chars:
+                  chunks.append(cur)
+                  cur = []
+                  cur_len = 0
+              cur.append(cfg)
+              cur_len += add
+          if cur:
+              chunks.append(cur)
+
+          all_ok = True
+          for idx, ch in enumerate(chunks, start=1):
+              part_note = f" (Part {idx}/{len(chunks)})" if len(chunks) > 1 else ""
+              msg = (
+                  f"آبدیت پروکسی هر 2 ساعت یکبار\n"
+                  f"post #{post_num}  {hhmm}  {jdate}\n\n"
+                  + "\n".join(ch)
+                  + f"\n\n⚡ Fresh configs drop every 2 hours — stay tuned!\n"
+                  + f"📦 Configs: {len(ch)}{part_note} | Sent: {offset + len(batch)}/{total}\n"
+                  + f"⏱ هر 2 ساعت یکبار\n"
+                  + f"📢 @v2reyonline"
+              )
+              r = requests.post(
+                  f"https://api.telegram.org/bot{token}/sendMessage",
+                  json={"chat_id": chat_id, "text": msg, "disable_web_page_preview": True},
+                  timeout=25,
+              )
+              if r.status_code == 200 and r.json().get("ok"):
+                  print(f"Sent chunk {idx}/{len(chunks)} ({len(ch)} configs).")
+              else:
+                  print(f"Telegram error: {r.status_code} {r.text[:200]}")
+                  all_ok = False
+                  break
+              time.sleep(1.0)
+
+          if all_ok:
+              new_offset = offset + len(batch)
+              with open("last_line.txt", "w", encoding="utf-8") as f:
+                  f.write(f"{list_sig}|{new_offset}|{post_num}")
+              print(f"Updated last_line.txt -> offset={new_offset}/{total}, post=#{post_num}")
+          EOF
+
+      - name: Commit and push updated files
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add texts.txt
+          git add texts.txt last_line.txt
           if git diff --staged --quiet; then
-            echo "No changes to texts.txt"
+            echo "No changes to commit"
           else
-            git commit -m "Hourly proxy update $(date -u +'%Y-%m-%d %H:%M UTC')"
+            git commit -m "Auto sync @v2reyonline $(date -u +'%Y-%m-%d %H:%M UTC')"
             git fetch origin main
             git rebase -X ours origin/main || git rebase --abort
             git push origin main
-            echo "Pushed texts.txt successfully"
           fi
-
-      - name: Send config batches to Telegram channel
-        env:
-          OUTPUT_FILE: texts.txt
-          CHANNEL_TAG: "@YourChannelUsername"
-          CONFIGS_PER_POST: "15"
-          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
-          TELEGRAM_CHANNEL_ID: ${{ secrets.TELEGRAM_CHANNEL_ID }}
-        run: python send_to_telegram.py
