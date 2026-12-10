@@ -30,7 +30,8 @@ CHANNEL = os.environ.get("TELEGRAM_CHANNEL_ID", "").strip()
 STATE_FILE = os.environ.get("STATE_FILE", "last_line.txt").strip()
 CONFIG_FILE = os.environ.get("CONFIG_FILE", "texts.txt").strip()
 
-MAX_LINES = int(os.environ.get("MAX_LINES", "3"))
+MAX_LINES = min(max(int(os.environ.get("MAX_LINES", "20")), 1), 20)
+MAX_CHAR_LIMIT = min(max(int(os.environ.get("MAX_CHAR_LIMIT", "4096")), 500), 4096)
 MAX_RETRIES = int(os.environ.get("MAX_RETRIES", "3"))
 REQUEST_TIMEOUT = int(os.environ.get("REQUEST_TIMEOUT", "30"))
 LOOP_CONFIGS = os.environ.get("LOOP_CONFIGS", "false").strip().lower() in ("1", "true", "yes")
@@ -72,15 +73,11 @@ if not TOKEN or not CHANNEL:
     print("❌ توکن یا آیدی کانال تنظیم نشده است!")
     sys.exit(1)
 
-if MAX_LINES < 1:
-    print("❌ مقدار MAX_LINES باید بزرگ‌تر یا مساوی ۱ باشد.")
-    sys.exit(1)
-
-print("✅ تنظیمات تلگرام صحیح است.")
+print(f"✅ تنظیمات تلگرام صحیح است (حداکثر در هر پست: {MAX_LINES} کانفیگ | سقف کاراکتر: {MAX_CHAR_LIMIT}).")
 
 
 # ==================================================
-# خواندن و ذخیره امن شمارنده (همراه با تشخیص تغییر لیست و جلوگیری از تکرار)
+# خواندن و ذخیره امن شمارنده
 # ==================================================
 
 def compute_configs_sig(lines: list[str]) -> str:
@@ -95,7 +92,6 @@ def read_state(current_sig: str) -> tuple[int, int]:
         if not content:
             return 0, 1
 
-        # فرمت جدید: sig|offset|post_counter
         if "|" in content:
             parts = content.split("|")
             saved_sig = parts[0].strip()
@@ -110,7 +106,6 @@ def read_state(current_sig: str) -> tuple[int, int]:
                 return 0, post_counter
             return offset, post_counter
 
-        # سازگاری با فرمت قدیمی که فقط یک عدد در last_line.txt بود
         number = int(content)
         if number < 0:
             print("⚠️ مقدار منفی در فایل شمارنده یافت شد؛ روی 0 تنظیم می‌شود.")
@@ -309,8 +304,8 @@ def send_telegram(message: str) -> bool:
     }
 
     msg_len = telegram_utf16_length(message)
-    if msg_len > 4096:
-        print(f"❌ طول پیام ({msg_len} کاراکتر UTF-16) از محدودیت ۴۰۹۶ تلگرام بیشتر است.")
+    if msg_len > MAX_CHAR_LIMIT:
+        print(f"❌ طول پیام ({msg_len} کاراکتر UTF-16) از محدودیت {MAX_CHAR_LIMIT} بیشتر است.")
         return False
 
     for attempt in range(1, MAX_RETRIES + 1):
@@ -397,20 +392,33 @@ def main() -> None:
     end_line = min(last_line + MAX_LINES, total_lines)
     selected_lines = all_lines[last_line:end_line]
 
-    print(f"\n📦 تعداد کانفیگ‌های انتخاب شده: {len(selected_lines)}")
+    print(f"\n📦 تعداد کانفیگ‌های کاندید (حداکثر {MAX_LINES}): {len(selected_lines)}")
 
-    processed_lines = []
+    processed_lines: list[str] = []
     for index, original_link in enumerate(selected_lines, start=last_line):
         print(f"\n🔧 پردازش کانفیگ شماره {index + 1}")
         fixed_link = fix_and_modify_link(original_link, index)
-        processed_lines.append(fixed_link)
+        candidate_lines = processed_lines + [fixed_link]
+        candidate_msg = build_message(candidate_lines, post_number)
+
+        if processed_lines and telegram_utf16_length(candidate_msg) > MAX_CHAR_LIMIT:
+            print(
+                f"⏭️ افزودن کانفیگ شماره {index + 1} از سقف {MAX_CHAR_LIMIT} کاراکتر عبور کرد؛ "
+                f"در پست بعدی ارسال می‌شود."
+            )
+            break
+
+        processed_lines = candidate_lines
+
+    if not processed_lines:
+        print("❌ حتی یک کانفیگ هم در سقف کاراکتر جا نشد.")
+        sys.exit(1)
 
     message = build_message(processed_lines, post_number)
-
-    while len(processed_lines) > 1 and telegram_utf16_length(message) > 4096:
-        print("⚠️ پیام طولانی شد؛ یک کانفیگ از این دسته به پست بعدی منتقل می‌شود.")
-        processed_lines.pop()
-        message = build_message(processed_lines, post_number)
+    print(
+        f"\n📏 طول نهایی پیام: {telegram_utf16_length(message)}/{MAX_CHAR_LIMIT} کاراکتر | "
+        f"تعداد نهایی در این پست: {len(processed_lines)}"
+    )
 
     print("\n📤 آماده ارسال به تلگرام...")
     success = send_telegram(message)
@@ -426,7 +434,7 @@ def main() -> None:
     print("🎉 عملیات با موفقیت انجام شد.")
     print(f"📨 شماره پست: {post_number}")
     print(f"📦 تعداد ارسال شده: {len(processed_lines)}")
-    print(f"📍 موقعیت جدید: {new_position}")
+    print(f"📍 موقعیت جدید: {new_position} از {total_lines}")
     print("=" * 50)
 
 
