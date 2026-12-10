@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-اسکریپت جمع‌آوری، تست سلامت و پینگ، مرتب‌سازی و ذخیره کانفیگ‌ها در texts.txt
+اسکریپت سه‌مرحله‌ای جمع‌آوری، اعتبارسنجی ساختار، تست سلامت/پینگ و ذخیره کانفیگ‌ها در texts.txt
 """
 
 import os
@@ -28,28 +28,63 @@ PROXY_SOURCES = [
     "https://raw.githubusercontent.com/Pawdroid/Free-servers/main/sub",
 ]
 
-MAX_WORKERS = int(os.environ.get("TEST_WORKERS", "25"))
-CONNECT_TIMEOUT = float(os.environ.get("CONNECT_TIMEOUT", "4.0"))
+OUTPUT_FILE = os.environ.get("OUTPUT_FILE", "texts.txt").strip()
+MAX_WORKERS = int(os.environ.get("TEST_WORKERS", "30"))
+CONNECT_TIMEOUT = float(os.environ.get("CONNECT_TIMEOUT", "3.5"))
 MAX_PING_MS = float(os.environ.get("MAX_PING_MS", "3500"))
 MAX_SAVED_CONFIGS = int(os.environ.get("MAX_SAVED_CONFIGS", "150"))
 USE_XRAY_IF_AVAILABLE = os.environ.get("USE_XRAY", "true").strip().lower() in ("1", "true", "yes")
+STRICT_XRAY_CHECK = os.environ.get("STRICT_XRAY", "true").strip().lower() in ("1", "true", "yes")
 TEST_URL = os.environ.get("TEST_URL", "http://cp.cloudflare.com/generate_204").strip()
 
+SUPPORTED_SCHEMES = (
+    "vless://",
+    "vmess://",
+    "trojan://",
+    "ss://",
+    "ssr://",
+    "hysteria://",
+    "hysteria2://",
+    "hy2://",
+    "tuic://",
+    "wireguard://",
+)
 
-# ==================== توابع استخراج لینک ====================
+
+# ==================== ابزارهای کمکی ====================
 def fix_b64_padding(s: str) -> str:
+    s = s.strip()
     return s + ("=" * (-len(s) % 4))
 
 
-def extract_proxy_links(text: str) -> List[str]:
-    patterns = [
-        r"(?:vless|vmess|trojan|ss|ssr|hysteria2?|hy2|tuic)://[^\s<>\"']+",
-    ]
-    links: List[str] = []
-    for pattern in patterns:
-        found = re.findall(pattern, text, flags=re.IGNORECASE)
-        links.extend(item.strip() for item in found if item.strip())
-    return links
+def is_valid_port(port: Any) -> bool:
+    try:
+        p = int(port)
+        return 1 <= p <= 65535
+    except (TypeError, ValueError):
+        return False
+
+
+def is_valid_host(host: Optional[str]) -> bool:
+    if not host:
+        return False
+    h = host.strip().strip("[]")
+    if not h or len(h) > 253 or any(ch.isspace() for ch in h):
+        return False
+    return True
+
+
+def find_free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return int(s.getsockname()[1])
+
+
+# ==================== مرحله ۱: دریافت و اعتبارسنجی ساختار ====================
+def extract_raw_links(text: str) -> List[str]:
+    pattern = r"(?:vless|vmess|trojan|ss|ssr|hysteria2?|hy2|tuic|wireguard)://[^\s<>\"']+"
+    matches = re.findall(pattern, text, flags=re.IGNORECASE)
+    return [m.strip() for m in matches if m.strip()]
 
 
 def try_decode_base64_blob(text: str) -> str:
@@ -59,8 +94,7 @@ def try_decode_base64_blob(text: str) -> str:
     if not re.fullmatch(r"[A-Za-z0-9+/=_-]+", compact):
         return ""
     try:
-        padded = fix_b64_padding(compact)
-        raw = base64.urlsafe_b64decode(padded)
+        raw = base64.urlsafe_b64decode(fix_b64_padding(compact))
         decoded = raw.decode("utf-8", errors="ignore")
         if "://" in decoded:
             return decoded
@@ -76,98 +110,129 @@ def fetch_proxies_from_source(url: str) -> List[str]:
         response.raise_for_status()
 
         content = response.text
-        proxies = extract_proxy_links(content)
-
-        if not proxies:
+        links = extract_raw_links(content)
+        if not links:
             decoded_blob = try_decode_base64_blob(content)
             if decoded_blob:
-                proxies = extract_proxy_links(decoded_blob)
+                links = extract_raw_links(decoded_blob)
 
-        print(f"✅ {url.split('/')[-1]}: {len(proxies)} لینک خام")
-        return proxies
+        print(f"✅ {url.split('/')[-1]}: {len(links)} لینک خام")
+        return links
     except Exception as e:
-        print(f"❌ خطا در {url}: {e}")
+        print(f"❌ خطا در دریافت از {url}: {e}")
         return []
 
 
-# ==================== استخراج هاست و پورت برای تست پینگ/اتصال ====================
-def extract_host_port(link: str) -> Optional[Tuple[str, int]]:
-    link = link.strip()
-    lower = link.lower()
+def validate_and_extract_endpoint(link: str) -> Optional[Tuple[str, int]]:
+    """
+    بررسی می‌کند که لینک از نظر ساختاری معتبر باشد و (host, port) معتبر برمی‌گرداند.
+    اگر ساختار خراب یا ناقص باشد، None برمی‌گرداند تا حذف شود.
+    """
+    cleaned = link.strip()
+    if not cleaned:
+        return None
+
+    lower = cleaned.lower()
+    if not lower.startswith(SUPPORTED_SCHEMES):
+        return None
 
     try:
         if lower.startswith("vmess://"):
-            b64_part = link[len("vmess://"):].split("#", 1)[0].strip()
-            decoded = base64.urlsafe_b64decode(fix_b64_padding(b64_part)).decode("utf-8", errors="ignore")
-            data = json.loads(decoded)
+            b64_part = cleaned[len("vmess://"):].split("#", 1)[0].strip()
+            if not b64_part:
+                return None
+            decoded_str = base64.urlsafe_b64decode(fix_b64_padding(b64_part)).decode("utf-8")
+            data = json.loads(decoded_str)
             if not isinstance(data, dict):
                 return None
+
             host = str(data.get("add", "")).strip()
-            port = int(data.get("port", 0))
-            if host and 1 <= port <= 65535:
-                return host, port
-            return None
+            port = data.get("port")
+            user_id = str(data.get("id", "")).strip()
+            if not user_id or not is_valid_host(host) or not is_valid_port(port):
+                return None
+            return host.strip("[]"), int(port)
 
-        parsed = urllib.parse.urlsplit(link)
-        host = parsed.hostname
-        port = parsed.port
-        if host and port and 1 <= port <= 65535:
-            return host, int(port)
+        if lower.startswith("vless://"):
+            parsed = urllib.parse.urlsplit(cleaned)
+            uuid = urllib.parse.unquote(parsed.username or "").strip()
+            if not uuid or not is_valid_host(parsed.hostname) or not is_valid_port(parsed.port):
+                return None
+            return parsed.hostname.strip("[]"), int(parsed.port)
 
-        # حالت ss://base64@host:port یا ss://base64
         if lower.startswith("ss://"):
-            body = link[len("ss://"):].split("#", 1)[0].split("?", 1)[0].strip()
+            body = cleaned[len("ss://"):].split("#", 1)[0].split("?", 1)[0].strip()
+            if not body:
+                return None
+
             if "@" in body:
-                _, host_part = body.rsplit("@", 1)
-                if ":" in host_part:
-                    h, p = host_part.rsplit(":", 1)
-                    h = h.strip("[]")
-                    if h and p.isdigit() and 1 <= int(p) <= 65535:
-                        return h, int(p)
+                user_part, host_part = body.rsplit("@", 1)
+                if not user_part or ":" not in host_part:
+                    return None
+                host, port_str = host_part.rsplit(":", 1)
+                if not is_valid_host(host) or not is_valid_port(port_str):
+                    return None
+                return host.strip("[]"), int(port_str)
             else:
                 decoded = base64.urlsafe_b64decode(fix_b64_padding(body)).decode("utf-8", errors="ignore")
-                if "@" in decoded and ":" in decoded.rsplit("@", 1)[1]:
-                    h, p = decoded.rsplit("@", 1)[1].rsplit(":", 1)
-                    h = h.strip("[]")
-                    if h and p.isdigit() and 1 <= int(p) <= 65535:
-                        return h, int(p)
+                if "@" not in decoded:
+                    return None
+                _, host_part = decoded.rsplit("@", 1)
+                if ":" not in host_part:
+                    return None
+                host, port_str = host_part.rsplit(":", 1)
+                if not is_valid_host(host) or not is_valid_port(port_str):
+                    return None
+                return host.strip("[]"), int(port_str)
+
+        parsed = urllib.parse.urlsplit(cleaned)
+        if not is_valid_host(parsed.hostname) or not is_valid_port(parsed.port):
+            return None
+        return parsed.hostname.strip("[]"), int(parsed.port)
+
     except Exception:
         return None
 
-    return None
+
+def filter_valid_structure(links: List[str]) -> List[Tuple[str, str, int]]:
+    valid: List[Tuple[str, str, int]] = []
+    for link in links:
+        endpoint = validate_and_extract_endpoint(link)
+        if endpoint is not None:
+            host, port = endpoint
+            valid.append((link, host, port))
+    return valid
 
 
+# ==================== مرحله ۲: تست اتصال و پینگ ====================
 def measure_socket_ping_ms(host: str, port: int, timeout: float = CONNECT_TIMEOUT) -> Optional[float]:
-    start = time.perf_counter()
     try:
         addr_info = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
         if not addr_info:
             return None
 
+        best_ms: Optional[float] = None
         for family, socktype, proto, _, sockaddr in addr_info:
-            s = socket.socket(family, socktype, proto)
-            s.settimeout(timeout)
+            sock = socket.socket(family, socktype, proto)
+            sock.settimeout(timeout)
             try:
                 t0 = time.perf_counter()
-                s.connect(sockaddr)
+                sock.connect(sockaddr)
                 elapsed_ms = (time.perf_counter() - t0) * 1000.0
-                s.close()
                 if elapsed_ms <= MAX_PING_MS:
-                    return round(elapsed_ms, 1)
+                    if best_ms is None or elapsed_ms < best_ms:
+                        best_ms = elapsed_ms
             except Exception:
+                pass
+            finally:
                 try:
-                    s.close()
+                    sock.close()
                 except Exception:
                     pass
-        return None
+
+        return round(best_ms, 1) if best_ms is not None else None
     except Exception:
         return None
-
-
-def find_free_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-        s.bind(("127.0.0.1", 0))
-        return int(s.getsockname()[1])
 
 
 def build_xray_outbound(link: str) -> Optional[Dict[str, Any]]:
@@ -175,15 +240,17 @@ def build_xray_outbound(link: str) -> Optional[Dict[str, Any]]:
     try:
         if lower.startswith("vless://"):
             parsed = urllib.parse.urlsplit(link)
-            uuid = urllib.parse.unquote(parsed.username or "")
-            host = parsed.hostname
-            port = parsed.port
-            if not uuid or not host or not port:
+            uuid = urllib.parse.unquote(parsed.username or "").strip()
+            host = (parsed.hostname or "").strip("[]")
+            port = int(parsed.port or 0)
+            if not uuid or not host or not is_valid_port(port):
                 return None
+
             qs = dict(urllib.parse.parse_qsl(parsed.query))
             encryption = qs.get("encryption") or "none"
             if encryption in ('""', "%22%22"):
                 encryption = "none"
+
             network = qs.get("type") or "tcp"
             security = qs.get("security") or "none"
 
@@ -194,19 +261,20 @@ def build_xray_outbound(link: str) -> Optional[Dict[str, Any]]:
                     "serverName": qs.get("sni") or host,
                 }
             if network == "ws":
-                headers = {}
+                headers: Dict[str, str] = {}
                 if qs.get("host"):
                     headers["Host"] = qs["host"]
                 stream["wsSettings"] = {
                     "path": qs.get("path") or "/",
                     "headers": headers,
                 }
+
             return {
                 "protocol": "vless",
                 "settings": {
                     "vnext": [{
                         "address": host,
-                        "port": int(port),
+                        "port": port,
                         "users": [{
                             "id": uuid,
                             "encryption": encryption,
@@ -220,17 +288,21 @@ def build_xray_outbound(link: str) -> Optional[Dict[str, Any]]:
             }
 
         if lower.startswith("vmess://"):
-            b64_part = link[len("vmess://"):].split("#", 1)[0].strip()
+            b64_part = cleaned = link[len("vmess://"):].split("#", 1)[0].strip()
+            _ = cleaned
             data = json.loads(base64.urlsafe_b64decode(fix_b64_padding(b64_part)).decode("utf-8"))
             if not isinstance(data, dict):
                 return None
-            host = str(data.get("add", "")).strip()
+
+            host = str(data.get("add", "")).strip().strip("[]")
             port = int(data.get("port", 0))
             uid = str(data.get("id", "")).strip()
-            if not host or not port or not uid:
+            if not host or not uid or not is_valid_port(port):
                 return None
+
             network = str(data.get("net", "tcp")).strip() or "tcp"
             security = str(data.get("tls", "none")).strip() or "none"
+
             stream = {"network": network, "security": security}
             if security == "tls":
                 stream["tlsSettings"] = {
@@ -245,6 +317,7 @@ def build_xray_outbound(link: str) -> Optional[Dict[str, Any]]:
                     "path": str(data.get("path") or "/"),
                     "headers": headers,
                 }
+
             return {
                 "protocol": "vmess",
                 "settings": {
@@ -295,7 +368,7 @@ def measure_xray_ping_ms(link: str, xray_bin: str) -> Optional[float]:
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
         )
-        time.sleep(0.35)
+        time.sleep(0.3)
 
         proxies = {
             "http": f"socks5h://127.0.0.1:{local_port}",
@@ -327,76 +400,92 @@ def measure_xray_ping_ms(link: str, xray_bin: str) -> Optional[float]:
                 pass
 
 
-def test_single_link(link: str, xray_bin: Optional[str]) -> Optional[Tuple[str, float]]:
-    host_port = extract_host_port(link)
-    if not host_port:
+def probe_link(item: Tuple[str, str, int], xray_bin: Optional[str]) -> Optional[Tuple[str, float]]:
+    link, host, port = item
+
+    socket_ms = measure_socket_ping_ms(host, port)
+    if socket_ms is None:
         return None
 
-    host, port = host_port
-    ping_ms = measure_socket_ping_ms(host, port)
-    if ping_ms is None:
-        return None
-
-    if xray_bin and link.lower().startswith(("vless://", "vmess://")):
+    lower = link.lower()
+    if xray_bin and lower.startswith(("vless://", "vmess://")):
         xray_ms = measure_xray_ping_ms(link, xray_bin)
         if xray_ms is not None:
             return link, xray_ms
-        # اگر در محیط CI به دلیل محدودیت IP تست پروکسی رد شد اما پورت سالم است، با پینگ سوکت نگه می‌داریم
-        return link, ping_ms
+        if STRICT_XRAY_CHECK:
+            return None
+        return link, socket_ms
 
-    return link, ping_ms
-
-
-def filter_and_sort_healthy_links(links: List[str]) -> List[Tuple[str, float]]:
-    xray_bin = shutil.which("xray") if USE_XRAY_IF_AVAILABLE else None
-    if xray_bin:
-        print(f"🛡️ هسته Xray یافت شد ({xray_bin})؛ تست ترکیبی انجام می‌شود.")
-    else:
-        print("📡 تست اتصال و پینگ TCP/Socket انجام می‌شود.")
-
-    healthy: List[Tuple[str, float]] = []
-    total = len(links)
-    done = 0
-
-    with ThreadPoolExecutor(max_workers=MAX_WORKERS) as executor:
-        futures = {executor.submit(test_single_link, link, xray_bin): link for link in links}
-        for future in as_completed(futures):
-            done += 1
-            res = future.result()
-            if res is not None:
-                healthy.append(res)
-            if done % 100 == 0 or done == total:
-                print(f"⏳ پیشرفت تست: {done}/{total} | سالم تا اینجا: {len(healthy)}")
-
-    healthy.sort(key=lambda item: item[1])
-    return healthy[:MAX_SAVED_CONFIGS]
+    return link, socket_ms
 
 
-# ==================== اصلی ====================
+# ==================== مرحله ۳: مرتب‌سازی و ذخیره نهایی ====================
+def save_healthy_configs(ranked_links: List[Tuple[str, float]], output_path: str = OUTPUT_FILE) -> None:
+    tmp_path = f"{output_path}.{os.getpid()}.tmp"
+    try:
+        with open(tmp_path, "w", encoding="utf-8") as f:
+            for link, _ in ranked_links:
+                f.write(link + "\n")
+        os.replace(tmp_path, output_path)
+    except Exception:
+        if os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+        raise
+
+
 def main() -> None:
     print("=" * 60)
-    print(f"🔄 شروع جمع‌آوری و تست کانفیگ‌ها - {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
+    print(f"🔄 شروع فرآیند سه‌مرحله‌ای - {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
 
-    all_links: List[str] = []
+    # جمع‌آوری خام و حذف تکراری
+    raw_links: List[str] = []
     for source in PROXY_SOURCES:
-        all_links.extend(fetch_proxies_from_source(source))
+        raw_links.extend(fetch_proxies_from_source(source))
 
-    unique_links = list(dict.fromkeys(all_links))
-    print(f"📊 لینک‌های یکتای خام: {len(unique_links)}")
+    unique_raw = list(dict.fromkeys(raw_links))
+    print(f"📥 لینک‌های خام یکتا: {len(unique_raw)}")
 
-    healthy_ranked = filter_and_sort_healthy_links(unique_links)
-    print(f"✅ کانفیگ‌های سالم و دارای پینگ (منتخب): {len(healthy_ranked)}")
+    # مرحله ۱: اعتبارسنجی ساختار
+    valid_structured = filter_valid_structure(unique_raw)
+    print(f"🧩 مرحله ۱ (ساختار سالم): {len(valid_structured)} لینک از {len(unique_raw)}")
 
-    with open("texts.txt", "w", encoding="utf-8") as f:
-        for link, ping_ms in healthy_ranked:
-            f.write(link + "\n")
+    # مرحله ۲: تست اتصال و پینگ (حذف قطع‌شده‌ها)
+    xray_bin = shutil.which("xray") if USE_XRAY_IF_AVAILABLE else None
+    if xray_bin:
+        print(f"🛡️ مرحله ۲: تست با Xray فعال است ({xray_bin}) | STRICT_XRAY={STRICT_XRAY_CHECK}")
+    else:
+        print("📡 مرحله ۲: تست اتصال سوکت/پینگ انجام می‌شود.")
 
-    if healthy_ranked:
-        best_ping = healthy_ranked[0][1]
-        worst_ping = healthy_ranked[-1][1]
-        print(f"⚡ بازه پینگ سالم‌ها: {best_ping} ms تا {worst_ping} ms")
+    active_links: List[Tuple[str, float]] = []
+    total = len(valid_structured)
+    done = 0
 
-    print("💾 فایل texts.txt فقط با کانفیگ‌های سالم به‌روزرسانی شد.")
+    if total > 0:
+        with ThreadPoolExecutor(max_workers=MAX_WORKERS) as executor:
+            futures = [executor.submit(probe_link, item, xray_bin) for item in valid_structured]
+            for future in as_completed(futures):
+                done += 1
+                res = future.result()
+                if res is not None:
+                    active_links.append(res)
+                if done % 100 == 0 or done == total:
+                    print(f"⏳ پیشرفت تست: {done}/{total} | فعال تا اینجا: {len(active_links)}")
+
+    # مرحله ۳: مرتب‌سازی بر اساس کمترین پینگ و ذخیره در texts.txt
+    active_links.sort(key=lambda pair: pair[1])
+    selected = active_links[:MAX_SAVED_CONFIGS]
+
+    save_healthy_configs(selected, OUTPUT_FILE)
+
+    print(f"✅ مرحله ۳: {len(selected)} کانفیگ سالم و فعال در {OUTPUT_FILE} ذخیره شد (قطع‌شده‌ها حذف شدند).")
+    if selected:
+        print(f"⚡ بهترین پینگ: {selected[0][1]} ms | بیشترین پینگ منتخب: {selected[-1][1]} ms")
+    else:
+        print("⚠️ هیچ کانفیگ فعالی از تست عبور نکرد؛ فایل خروجی خالی شد تا لینک‌های قطع‌شده ارسال نشوند.")
+
     print("=" * 60)
 
 
