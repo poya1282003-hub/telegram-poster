@@ -1,19 +1,76 @@
-- name: Send hourly batch to @v2reyonline (capped cleanly)
+name: Auto Update Every 2h and Send 3 Per Post Every 1h
+
+on:
+  schedule:
+    - cron: "0 * * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: proxy-2h-send-1h-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  run-pipeline:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install requests jdatetime
+
+      - name: Install Xray-core
+        run: |
+          curl -sSL -o /tmp/xray.zip https://github.com/XTLS/Xray-core/releases/latest/download/Xray-linux-64.zip
+          unzip -o /tmp/xray.zip xray -d /tmp/xray_bin
+          sudo mv /tmp/xray_bin/xray /usr/local/bin/xray
+          sudo chmod +x /usr/local/bin/xray
+          xray version
+
+      - name: Update configs every 2 hours (and on manual run)
+        env:
+          OUTPUT_FILE: texts.txt
+          CHANNEL_TAG: "@v2reyonline"
+          TEST_WORKERS: "35"
+          CONNECT_TIMEOUT: "4.0"
+          MAX_PING_MS: "3500"
+          MAX_XRAY_CANDIDATES: "500"
+          MAX_SAVED_CONFIGS: "60"
+          STRICT_XRAY: "true"
+          SOCKET_FALLBACK: "true"
+        run: |
+          HOUR_NUM=$(date -u +%H)
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ] || [ $((10#$HOUR_NUM % 2)) -eq 0 ]; then
+            python update_and_build.py
+            echo "0" > last_line.txt
+          else
+            echo "Odd hour ($HOUR_NUM UTC): keeping existing texts.txt for next 3-config post"
+          fi
+
+      - name: Send 3 configs per post to @v2reyonline without duplicates
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHANNEL_ID: ${{ secrets.TELEGRAM_CHANNEL_ID }}
-          MAX_CONFIGS_PER_POST: "20"
-          MAX_TOTAL_CONFIGS: "50"
+          MAX_LINES: "3"
         run: |
           python - << 'EOF'
-          import os, time, hashlib, requests
+          import os, hashlib, requests
           from datetime import datetime, timezone, timedelta
           import jdatetime
 
           token = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
           chat_id = os.environ.get("TELEGRAM_CHANNEL_ID", "").strip()
-          per_post_cap = max(1, int(os.environ.get("MAX_CONFIGS_PER_POST", "20")))
-          total_cap = max(1, int(os.environ.get("MAX_TOTAL_CONFIGS", "50")))
+          max_lines = max(1, int(os.environ.get("MAX_LINES", "3")))
 
           if not token or not chat_id:
               print("TELEGRAM_BOT_TOKEN or TELEGRAM_CHANNEL_ID not set; skipping Telegram send.")
@@ -24,7 +81,7 @@
               raise SystemExit(0)
 
           with open("texts.txt", "r", encoding="utf-8") as f:
-              configs = [line.strip() for line in f if line.strip()][:total_cap]
+              configs = [line.strip() for line in f if line.strip()]
 
           total = len(configs)
           if total == 0:
@@ -49,37 +106,21 @@
               print(f"All {total} configs in current cycle already sent; waiting for next update.")
               raise SystemExit(0)
 
-          candidate_batch = configs[offset : offset + per_post_cap]
-          if not candidate_batch:
+          batch = configs[offset : offset + max_lines]
+          if not batch:
               raise SystemExit(0)
 
           tehran = datetime.now(timezone.utc) + timedelta(hours=3, minutes=30)
           hhmm = tehran.strftime("%H:%M")
           jdate = jdatetime.date.fromgregorian(year=tehran.year, month=tehran.month, day=tehran.day).strftime("%Y/%m/%d")
 
-          max_chars = 3900
-          chosen = []
-          for cfg in candidate_batch:
-              trial = chosen + [cfg]
-              trial_msg = (
-                  f"آبدیت پروکسی هر 2 ساعت یکبار\n"
-                  f"🎯 post #{post_num}  🕒 {hhmm}  📅 {jdate}\n\n"
-                  f"```\n" + "\n".join(trial) + "\n```\n\n"
-                  f"⚡ Fresh configs drop every 2 hours — stay tuned!\n"
-                  f"📦 Configs: {len(trial)}\n"
-                  f"📢 @v2reyonline"
-              )
-              if len(trial_msg) <= max_chars or not chosen:
-                  chosen = trial
-              else:
-                  break
-
+          code_block = "```\n" + "\n".join(batch) + "\n```"
           msg = (
               f"آبدیت پروکسی هر 2 ساعت یکبار\n"
               f"🎯 post #{post_num}  🕒 {hhmm}  📅 {jdate}\n\n"
-              f"```\n" + "\n".join(chosen) + "\n```\n\n"
+              f"{code_block}\n\n"
               f"⚡ Fresh configs drop every 2 hours — stay tuned!\n"
-              f"📦 Configs: {len(chosen)}\n"
+              f"📦 Configs: {len(batch)}\n"
               f"📢 @v2reyonline"
           )
 
@@ -95,10 +136,24 @@
           )
           print("TG status:", r.status_code, "response:", r.text[:250])
           if r.status_code == 200 and r.json().get("ok"):
-              new_offset = offset + len(chosen)
+              new_offset = offset + len(batch)
               with open("last_line.txt", "w", encoding="utf-8") as f:
                   f.write(f"{list_sig}|{new_offset}|{post_num}")
-              print(f"Sent {len(chosen)} configs; offset={new_offset}/{total}, post=#{post_num}")
+              print(f"Sent {len(batch)} configs; offset={new_offset}/{total}, post=#{post_num}")
           else:
               raise SystemExit(1)
           EOF
+
+      - name: Commit and push updated files
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add texts.txt last_line.txt
+          if git diff --staged --quiet; then
+            echo "No changes to commit"
+          else
+            git commit -m "Auto sync @v2reyonline $(date -u +'%Y-%m-%d %H:%M UTC')"
+            git fetch origin main
+            git rebase -X ours origin/main || git rebase --abort
+            git push origin main
+          fi
