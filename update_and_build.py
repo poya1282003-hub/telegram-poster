@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-اسکریپت جمع‌آوری، پالایش کیفی، تست با Xray و جایگزینی کامل texts.txt در هر اجرا
+اسکریپت جمع‌آوری، پالایش کیفی با اولویت کانفیگ‌های استاندارد، تست و جایگزینی texts.txt
 """
 
 import os
@@ -34,20 +34,12 @@ MAX_WORKERS = int(os.environ.get("TEST_WORKERS", "35"))
 CONNECT_TIMEOUT = float(os.environ.get("CONNECT_TIMEOUT", "4.0"))
 MAX_PING_MS = float(os.environ.get("MAX_PING_MS", "3500"))
 MAX_XRAY_CANDIDATES = int(os.environ.get("MAX_XRAY_CANDIDATES", "500"))
-MAX_SAVED_CONFIGS = int(os.environ.get("MAX_SAVED_CONFIGS", "100"))
+MAX_SAVED_CONFIGS = int(os.environ.get("MAX_SAVED_CONFIGS", "50"))
 STRICT_XRAY_CHECK = os.environ.get("STRICT_XRAY", "true").strip().lower() in ("1", "true", "yes")
 ALLOW_SOCKET_FALLBACK = os.environ.get("SOCKET_FALLBACK", "true").strip().lower() in ("1", "true", "yes")
 TEST_URL = os.environ.get("TEST_URL", "http://cp.cloudflare.com/generate_204").strip()
 
-SUPPORTED_SCHEMES = ("vless://", "vmess://", "trojan://", "ss://")
-VALID_SS_METHODS = {
-    "aes-128-gcm",
-    "aes-256-gcm",
-    "chacha20-ietf-poly1305",
-    "2022-blake3-aes-128-gcm",
-    "2022-blake3-aes-256-gcm",
-    "2022-blake3-chacha20-poly1305",
-}
+SUPPORTED_SCHEMES = ("vless://", "vmess://", "trojan://")
 
 _DEBUG_LOCK = threading.Lock()
 _DEBUG_ERRORS_SHOWN = 0
@@ -99,6 +91,13 @@ def is_ip_address(value: str) -> bool:
             return False
 
 
+def is_domain(value: str) -> bool:
+    v = value.strip().strip(".")
+    if not v or is_ip_address(v):
+        return False
+    return "." in v and not v.replace(".", "").isdigit()
+
+
 def find_free_port() -> int:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
         s.bind(("127.0.0.1", 0))
@@ -109,9 +108,54 @@ def normalize_link_key(link: str) -> str:
     return link.split("#", 1)[0].strip()
 
 
-# ==================== مرحله ۱: دریافت و پالایش کیفی ====================
+def compute_quality_penalty_ms(
+    protocol: str,
+    port: int,
+    security: str,
+    network: str,
+    host_addr: str,
+    sni: str,
+    ws_host: str,
+) -> float:
+    """
+    جریمه زمانی (میلی‌ثانیه) برای اولویت دادن به کانفیگ‌های استانداردتر و باکیفیت‌تر.
+    عدد کمتر = اولویت بالاتر.
+    """
+    penalty = 0.0
+    if protocol == "vless":
+        penalty -= 200.0
+    elif protocol == "trojan":
+        penalty -= 100.0
+
+    if security == "tls":
+        penalty -= 250.0
+    elif security == "reality":
+        penalty -= 150.0
+    else:
+        penalty += 500.0
+
+    if port == 443:
+        penalty -= 150.0
+    elif port in (80, 8080, 8880, 2052, 2082, 2086, 2095):
+        penalty += 350.0
+
+    if sni and ws_host:
+        penalty -= 150.0
+    elif sni or ws_host:
+        penalty -= 50.0
+
+    if is_domain(sni or ws_host or host_addr):
+        penalty -= 100.0
+
+    if network in ("ws", "grpc", "tcp"):
+        penalty -= 50.0
+
+    return penalty
+
+
+# ==================== مرحله ۱: دریافت و پالایش با اولویت کیفیت ====================
 def extract_raw_links(text: str) -> List[str]:
-    pattern = r"(?:vless|vmess|trojan|ss)://[^\s<>\"']+"
+    pattern = r"(?:vless|vmess|trojan)://[^\s<>\"']+"
     matches = re.findall(pattern, text, flags=re.IGNORECASE)
     return [m.strip() for m in matches if m.strip()]
 
@@ -175,7 +219,7 @@ def _attach_transport(stream: Dict[str, Any], network: str, path: str, host_head
     return None
 
 
-def build_xray_outbound(link: str) -> Optional[Tuple[Dict[str, Any], str, int]]:
+def build_quality_outbound(link: str) -> Optional[Tuple[Dict[str, Any], str, int, float]]:
     cleaned = link.strip()
     lower = cleaned.lower()
     if not lower.startswith(SUPPORTED_SCHEMES):
@@ -204,10 +248,13 @@ def build_xray_outbound(link: str) -> Optional[Tuple[Dict[str, Any], str, int]]:
             sni = str(data.get("sni", "")).strip()
             path = str(data.get("path") or "/").strip()
 
-            if network == "ws" and security == "tls" and not ws_host and not sni and is_ip_address(host):
+            # رد کردن کانفیگ‌های بدون TLS روی پورت‌های ناامن یا WS+TLS بدون host/sni
+            if security == "none" and port in (80, 8080, 8880):
+                return None
+            if network == "ws" and security == "tls" and not ws_host and not sni:
                 return None
 
-            effective_sni = sni or ws_host or (host if not is_ip_address(host) else "")
+            effective_sni = sni or ws_host or (host if is_domain(host) else "")
             if security == "tls" and not effective_sni:
                 return None
 
@@ -242,7 +289,8 @@ def build_xray_outbound(link: str) -> Optional[Tuple[Dict[str, Any], str, int]]:
                 "streamSettings": stream,
                 "tag": "proxy",
             }
-            return outbound, host, port
+            penalty = compute_quality_penalty_ms("vmess", port, security, network, host, sni, ws_host)
+            return outbound, host, port, penalty
 
         parsed = urllib.parse.urlsplit(cleaned)
         qs = dict(urllib.parse.parse_qsl(parsed.query))
@@ -267,12 +315,14 @@ def build_xray_outbound(link: str) -> Optional[Tuple[Dict[str, Any], str, int]]:
             ws_host = (qs.get("host") or "").strip()
             path = (qs.get("path") or qs.get("serviceName") or "/").strip()
 
-            if network == "ws" and security == "tls" and not ws_host and not sni and is_ip_address(host):
+            if security == "none" and port in (80, 8080, 8880):
+                return None
+            if network == "ws" and security == "tls" and not ws_host and not sni:
                 return None
 
             stream = {"security": security}
             if security == "tls":
-                effective_sni = sni or ws_host or (host if not is_ip_address(host) else "")
+                effective_sni = sni or ws_host or (host if is_domain(host) else "")
                 if not effective_sni:
                     return None
                 stream["tlsSettings"] = {
@@ -319,7 +369,8 @@ def build_xray_outbound(link: str) -> Optional[Tuple[Dict[str, Any], str, int]]:
                 "streamSettings": stream,
                 "tag": "proxy",
             }
-            return outbound, host, port
+            penalty = compute_quality_penalty_ms("vless", port, security, network, host, sni, ws_host)
+            return outbound, host, port, penalty
 
         if lower.startswith("trojan://"):
             password = urllib.parse.unquote(parsed.username or "").strip()
@@ -339,9 +390,14 @@ def build_xray_outbound(link: str) -> Optional[Tuple[Dict[str, Any], str, int]]:
             ws_host = (qs.get("host") or "").strip()
             path = (qs.get("path") or qs.get("serviceName") or "/").strip()
 
+            if security == "none" and port in (80, 8080, 8880):
+                return None
+            if network == "ws" and security == "tls" and not ws_host and not sni:
+                return None
+
             stream = {"security": security}
             if security == "tls":
-                effective_sni = sni or ws_host or (host if not is_ip_address(host) else "")
+                effective_sni = sni or ws_host or (host if is_domain(host) else "")
                 if not effective_sni:
                     return None
                 stream["tlsSettings"] = {
@@ -366,48 +422,8 @@ def build_xray_outbound(link: str) -> Optional[Tuple[Dict[str, Any], str, int]]:
                 "streamSettings": stream,
                 "tag": "proxy",
             }
-            return outbound, host, port
-
-        if lower.startswith("ss://"):
-            body = cleaned[len("ss://"):].split("#", 1)[0].split("?", 1)[0].strip()
-            if "@" in body:
-                user_b64, host_part = body.rsplit("@", 1)
-                decoded_user = base64.urlsafe_b64decode(fix_b64_padding(user_b64)).decode("utf-8", errors="ignore")
-                if ":" not in decoded_user:
-                    decoded_user = urllib.parse.unquote(user_b64)
-            else:
-                decoded_all = base64.urlsafe_b64decode(fix_b64_padding(body)).decode("utf-8", errors="ignore")
-                if "@" not in decoded_all:
-                    return None
-                decoded_user, host_part = decoded_all.rsplit("@", 1)
-
-            if ":" not in decoded_user or ":" not in host_part:
-                return None
-
-            method, password = decoded_user.split(":", 1)
-            method = method.strip().lower()
-            if method not in VALID_SS_METHODS or not password:
-                return None
-
-            host, port_str = host_part.rsplit(":", 1)
-            host = host.strip().strip("[]")
-            if not is_valid_host(host) or not is_valid_port(port_str):
-                return None
-            port = int(port_str)
-
-            outbound = {
-                "protocol": "shadowsocks",
-                "settings": {
-                    "servers": [{
-                        "address": host,
-                        "port": port,
-                        "method": method,
-                        "password": password,
-                    }]
-                },
-                "tag": "proxy",
-            }
-            return outbound, host, port
+            penalty = compute_quality_penalty_ms("trojan", port, security, network, host, sni, ws_host)
+            return outbound, host, port, penalty
 
     except Exception:
         return None
@@ -488,7 +504,6 @@ def measure_xray_real_ping_ms(outbound: Dict[str, Any], xray_bin: str) -> Option
 
         if resp.status_code in (200, 204) and elapsed_ms <= MAX_PING_MS:
             return round(elapsed_ms, 1)
-        log_xray_debug(f"status={resp.status_code} elapsed={elapsed_ms:.0f}ms ({outbound.get('protocol')})")
         return None
     except Exception as e:
         log_xray_debug(f"{outbound.get('protocol')}: {type(e).__name__}: {str(e)[:120]}")
@@ -529,7 +544,7 @@ def save_healthy_configs(ranked_links: List[Tuple[str, float]], output_path: str
 
 def main() -> None:
     print("=" * 60)
-    print(f"🔄 شروع فرآیند پالایش و جایگزینی کانفیگ‌ها - {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
+    print(f"🔄 شروع فرآیند پالایش با اولویت کیفیت - {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
 
     raw_links: List[str] = []
     for source in PROXY_SOURCES:
@@ -544,50 +559,51 @@ def main() -> None:
     unique_raw = list(deduped.values())
     print(f"📥 لینک‌های خام یکتا: {len(unique_raw)}")
 
-    parsed_items: List[Tuple[str, Dict[str, Any], str, int]] = []
+    parsed_items: List[Tuple[str, Dict[str, Any], str, int, float]] = []
     for link in unique_raw:
-        built = build_xray_outbound(link)
+        built = build_quality_outbound(link)
         if built is not None:
-            outbound, host, port = built
-            parsed_items.append((link, outbound, host, port))
+            outbound, host, port, penalty = built
+            parsed_items.append((link, outbound, host, port, penalty))
 
-    print(f"🧩 مرحله ۱ (ساختار و کیفیت معتبر): {len(parsed_items)} لینک از {len(unique_raw)}")
+    print(f"🧩 مرحله ۱ (استاندارد و باکیفیت): {len(parsed_items)} لینک از {len(unique_raw)}")
 
-    socket_passed: List[Tuple[str, Dict[str, Any], float]] = []
+    socket_passed: List[Tuple[str, Dict[str, Any], float, float]] = []
     with ThreadPoolExecutor(max_workers=MAX_WORKERS) as executor:
         future_map = {
-            executor.submit(measure_socket_ping_ms, host, port): (link, outbound)
-            for link, outbound, host, port in parsed_items
+            executor.submit(measure_socket_ping_ms, host, port): (link, outbound, penalty)
+            for link, outbound, host, port, penalty in parsed_items
         }
         for future in as_completed(future_map):
             ms = future.result()
             if ms is not None:
-                link, outbound = future_map[future]
-                socket_passed.append((link, outbound, ms))
+                link, outbound, penalty = future_map[future]
+                socket_passed.append((link, outbound, ms, penalty))
 
-    socket_passed.sort(key=lambda x: x[2])
-    print(f"📡 مرحله ۲-الف (پاسخ سوکت زیر {MAX_PING_MS}ms): {len(socket_passed)} لینک")
+    # مرتب‌سازی بر اساس پینگ سوکت + امتیاز کیفی
+    socket_passed.sort(key=lambda x: x[2] + x[3])
+    print(f"📡 مرحله ۲-الف (پاسخ سوکت معتبر): {len(socket_passed)} لینک")
 
     xray_bin = shutil.which("xray")
     xray_verified: List[Tuple[str, float]] = []
 
     if xray_bin:
         candidates = socket_passed[:MAX_XRAY_CANDIDATES]
-        print(f"🛡️ مرحله ۲-ب: تست Xray روی {len(candidates)} کاندید سریع‌تر...")
+        print(f"🛡️ مرحله ۲-ب: تست Xray روی {len(candidates)} کاندید اولویت‌دار...")
         with ThreadPoolExecutor(max_workers=min(MAX_WORKERS, 16)) as executor:
             future_map = {
-                executor.submit(measure_xray_real_ping_ms, outbound, xray_bin): (link, sock_ms)
-                for link, outbound, sock_ms in candidates
+                executor.submit(measure_xray_real_ping_ms, outbound, xray_bin): (link, sock_ms, penalty)
+                for link, outbound, sock_ms, penalty in candidates
             }
             done = 0
             for future in as_completed(future_map):
                 done += 1
                 real_ms = future.result()
-                link, sock_ms = future_map[future]
+                link, sock_ms, penalty = future_map[future]
                 if real_ms is not None:
-                    xray_verified.append((link, real_ms))
+                    xray_verified.append((link, real_ms + penalty))
                 elif not STRICT_XRAY_CHECK:
-                    xray_verified.append((link, sock_ms + 1500.0))
+                    xray_verified.append((link, sock_ms + 1500.0 + penalty))
 
                 if done % 100 == 0 or done == len(candidates):
                     print(f"⏳ پیشرفت تست Xray: {done}/{len(candidates)} | تاییدشده: {len(xray_verified)}")
@@ -595,10 +611,10 @@ def main() -> None:
     if xray_verified:
         xray_verified.sort(key=lambda pair: pair[1])
         selected = xray_verified[:MAX_SAVED_CONFIGS]
-        mode_note = "تاییدشده Xray"
+        mode_note = "اولویت‌دار تاییدشده Xray"
     elif ALLOW_SOCKET_FALLBACK and socket_passed:
-        selected = [(link, sock_ms) for link, _, sock_ms in socket_passed[:MAX_SAVED_CONFIGS]]
-        mode_note = "پالایش‌شده سریع‌ترین سوکت (fallback)"
+        selected = [(link, sock_ms + penalty) for link, _, sock_ms, penalty in socket_passed[:MAX_SAVED_CONFIGS]]
+        mode_note = "اولویت‌دار سریع‌ترین سوکت (fallback)"
     else:
         selected = []
         mode_note = "خالی"
@@ -607,7 +623,7 @@ def main() -> None:
 
     print(f"✅ مرحله ۳: {len(selected)} کانفیگ ({mode_note}) جایگزین قبلی‌ها در {OUTPUT_FILE} شد.")
     if selected:
-        print(f"⚡ بهترین پینگ: {selected[0][1]} ms | بیشترین پینگ منتخب: {selected[-1][1]} ms")
+        print(f"⚡ بهترین امتیاز/پینگ: {round(selected[0][1], 1)} | بیشترین منتخب: {round(selected[-1][1], 1)}")
     else:
         print("⚠️ هیچ کانفیگی ذخیره نشد.")
     print("=" * 60)
