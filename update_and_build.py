@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-اسکریپت پیشرفته جمع‌آوری، پالایش ساختاری و کیفی، و تست واقعی اتصال با هسته Xray
+اسکریپت جمع‌آوری، پالایش کیفی، تست با Xray و جایگزینی کامل texts.txt در هر اجرا
 """
 
 import os
@@ -36,6 +36,7 @@ MAX_PING_MS = float(os.environ.get("MAX_PING_MS", "3500"))
 MAX_XRAY_CANDIDATES = int(os.environ.get("MAX_XRAY_CANDIDATES", "500"))
 MAX_SAVED_CONFIGS = int(os.environ.get("MAX_SAVED_CONFIGS", "100"))
 STRICT_XRAY_CHECK = os.environ.get("STRICT_XRAY", "true").strip().lower() in ("1", "true", "yes")
+ALLOW_SOCKET_FALLBACK = os.environ.get("SOCKET_FALLBACK", "true").strip().lower() in ("1", "true", "yes")
 TEST_URL = os.environ.get("TEST_URL", "http://cp.cloudflare.com/generate_204").strip()
 
 SUPPORTED_SCHEMES = ("vless://", "vmess://", "trojan://", "ss://")
@@ -57,7 +58,7 @@ def log_xray_debug(msg: str) -> None:
     with _DEBUG_LOCK:
         if _DEBUG_ERRORS_SHOWN < 8:
             _DEBUG_ERRORS_SHOWN += 1
-            print(f"🔎 نمونه خطای Xray: {msg}")
+            print(f"🔎 تشخیص تست Xray: {msg}")
 
 
 # ==================== ابزارهای کمکی ====================
@@ -151,6 +152,29 @@ def fetch_proxies_from_source(url: str) -> List[str]:
         return []
 
 
+def _attach_transport(stream: Dict[str, Any], network: str, path: str, host_header: str) -> Optional[Dict[str, Any]]:
+    if network in ("tcp", "raw"):
+        stream["network"] = "tcp"
+        return stream
+    if network == "ws":
+        stream["network"] = "ws"
+        headers: Dict[str, str] = {}
+        if host_header:
+            headers["Host"] = host_header
+        stream["wsSettings"] = {
+            "path": path if path.startswith("/") else f"/{path}" if path else "/",
+            "headers": headers,
+        }
+        return stream
+    if network == "grpc":
+        stream["network"] = "grpc"
+        stream["grpcSettings"] = {
+            "serviceName": path.lstrip("/"),
+        }
+        return stream
+    return None
+
+
 def build_xray_outbound(link: str) -> Optional[Tuple[Dict[str, Any], str, int]]:
     cleaned = link.strip()
     lower = cleaned.lower()
@@ -173,13 +197,12 @@ def build_xray_outbound(link: str) -> Optional[Tuple[Dict[str, Any], str, int]]:
                 return None
 
             network = str(data.get("net", "tcp")).strip().lower() or "tcp"
-            security = str(data.get("tls", "none")).strip().lower() or "none"
-            if security not in ("tls", "none", ""):
-                return None
-            security = "tls" if security == "tls" else "none"
+            tls_raw = str(data.get("tls", "")).strip().lower()
+            security = "tls" if tls_raw in ("tls", "1", "true") else "none"
 
             ws_host = str(data.get("host", "")).strip()
             sni = str(data.get("sni", "")).strip()
+            path = str(data.get("path") or "/").strip()
 
             if network == "ws" and security == "tls" and not ws_host and not sni and is_ip_address(host):
                 return None
@@ -188,33 +211,20 @@ def build_xray_outbound(link: str) -> Optional[Tuple[Dict[str, Any], str, int]]:
             if security == "tls" and not effective_sni:
                 return None
 
-            stream: Dict[str, Any] = {"network": network, "security": security}
+            stream: Dict[str, Any] = {"security": security}
             if security == "tls":
                 stream["tlsSettings"] = {
                     "allowInsecure": True,
                     "serverName": effective_sni,
                 }
 
-            if network == "ws":
-                headers: Dict[str, str] = {}
-                if ws_host or effective_sni:
-                    headers["Host"] = ws_host or effective_sni
-                stream["wsSettings"] = {
-                    "path": str(data.get("path") or "/"),
-                    "headers": headers,
-                }
-            elif network == "grpc":
-                stream["grpcSettings"] = {
-                    "serviceName": str(data.get("path") or ""),
-                }
-            elif network == "httpupgrade":
-                headers = {}
-                if ws_host or effective_sni:
-                    headers["Host"] = ws_host or effective_sni
-                stream["httpupgradeSettings"] = {
-                    "path": str(data.get("path") or "/"),
-                    "headers": headers,
-                }
+            host_hdr = ws_host or effective_sni
+            if _attach_transport(stream, network, path, host_hdr) is None:
+                return None
+
+            scy = str(data.get("scy") or "auto").strip().lower()
+            if scy not in ("auto", "aes-128-gcm", "chacha20-poly1305", "none", "zero"):
+                scy = "auto"
 
             outbound = {
                 "protocol": "vmess",
@@ -224,7 +234,7 @@ def build_xray_outbound(link: str) -> Optional[Tuple[Dict[str, Any], str, int]]:
                         "port": port,
                         "users": [{
                             "id": uid,
-                            "security": str(data.get("scy") or "auto"),
+                            "security": scy,
                             "level": 0,
                         }],
                     }]
@@ -244,19 +254,23 @@ def build_xray_outbound(link: str) -> Optional[Tuple[Dict[str, Any], str, int]]:
             if not uuid or not is_valid_host(host) or not is_valid_port(port):
                 return None
 
-            encryption = qs.get("encryption") or "none"
-            if encryption in ('""', "%22%22"):
+            encryption = (qs.get("encryption") or "none").strip()
+            if encryption in ('""', "%22%22", ""):
                 encryption = "none"
 
             network = (qs.get("type") or "tcp").strip().lower()
             security = (qs.get("security") or "none").strip().lower()
+            if security in ("", "0", "false"):
+                security = "none"
+
             sni = (qs.get("sni") or "").strip()
             ws_host = (qs.get("host") or "").strip()
+            path = (qs.get("path") or qs.get("serviceName") or "/").strip()
 
             if network == "ws" and security == "tls" and not ws_host and not sni and is_ip_address(host):
                 return None
 
-            stream = {"network": network, "security": security}
+            stream = {"security": security}
             if security == "tls":
                 effective_sni = sni or ws_host or (host if not is_ip_address(host) else "")
                 if not effective_sni:
@@ -270,33 +284,23 @@ def build_xray_outbound(link: str) -> Optional[Tuple[Dict[str, Any], str, int]]:
                 if not pbk or not sni:
                     return None
                 stream["realitySettings"] = {
+                    "show": False,
                     "serverName": sni,
-                    "fingerprint": (qs.get("fp") or "chrome").strip(),
+                    "fingerprint": (qs.get("fp") or "chrome").strip() or "chrome",
                     "publicKey": pbk,
                     "shortId": (qs.get("sid") or "").strip(),
-                    "spiderX": (qs.get("spx") or "/").strip(),
+                    "spiderX": (qs.get("spx") or "/").strip() or "/",
                 }
+            elif security != "none":
+                return None
 
-            if network == "ws":
-                headers = {}
-                if ws_host or sni:
-                    headers["Host"] = ws_host or sni
-                stream["wsSettings"] = {
-                    "path": qs.get("path") or "/",
-                    "headers": headers,
-                }
-            elif network == "grpc":
-                stream["grpcSettings"] = {
-                    "serviceName": qs.get("serviceName") or qs.get("path") or "",
-                }
-            elif network == "httpupgrade":
-                headers = {}
-                if ws_host or sni:
-                    headers["Host"] = ws_host or sni
-                stream["httpupgradeSettings"] = {
-                    "path": qs.get("path") or "/",
-                    "headers": headers,
-                }
+            host_hdr = ws_host or sni
+            if _attach_transport(stream, network, path, host_hdr) is None:
+                return None
+
+            flow = (qs.get("flow") or "").strip()
+            if security != "reality" and "vision" in flow.lower():
+                flow = ""
 
             outbound = {
                 "protocol": "vless",
@@ -307,7 +311,7 @@ def build_xray_outbound(link: str) -> Optional[Tuple[Dict[str, Any], str, int]]:
                         "users": [{
                             "id": uuid,
                             "encryption": encryption,
-                            "flow": (qs.get("flow") or "").strip(),
+                            "flow": flow,
                             "level": 0,
                         }],
                     }]
@@ -326,10 +330,16 @@ def build_xray_outbound(link: str) -> Optional[Tuple[Dict[str, Any], str, int]]:
 
             network = (qs.get("type") or "tcp").strip().lower()
             security = (qs.get("security") or "tls").strip().lower()
+            if security in ("", "tls"):
+                security = "tls"
+            elif security != "none":
+                return None
+
             sni = (qs.get("sni") or "").strip()
             ws_host = (qs.get("host") or "").strip()
+            path = (qs.get("path") or qs.get("serviceName") or "/").strip()
 
-            stream = {"network": network, "security": security}
+            stream = {"security": security}
             if security == "tls":
                 effective_sni = sni or ws_host or (host if not is_ip_address(host) else "")
                 if not effective_sni:
@@ -339,18 +349,9 @@ def build_xray_outbound(link: str) -> Optional[Tuple[Dict[str, Any], str, int]]:
                     "serverName": effective_sni,
                 }
 
-            if network == "ws":
-                headers = {}
-                if ws_host or sni:
-                    headers["Host"] = ws_host or sni
-                stream["wsSettings"] = {
-                    "path": qs.get("path") or "/",
-                    "headers": headers,
-                }
-            elif network == "grpc":
-                stream["grpcSettings"] = {
-                    "serviceName": qs.get("serviceName") or qs.get("path") or "",
-                }
+            host_hdr = ws_host or sni
+            if _attach_transport(stream, network, path, host_hdr) is None:
+                return None
 
             outbound = {
                 "protocol": "trojan",
@@ -413,7 +414,7 @@ def build_xray_outbound(link: str) -> Optional[Tuple[Dict[str, Any], str, int]]:
     return None
 
 
-# ==================== مرحله ۲: تست سوکت و تست واقعی Xray ====================
+# ==================== مرحله ۲: تست سوکت و تست Xray ====================
 def measure_socket_ping_ms(host: str, port: int, timeout: float = CONNECT_TIMEOUT) -> Optional[float]:
     try:
         addr_info = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
@@ -465,15 +466,16 @@ def measure_xray_real_ping_ms(outbound: Dict[str, Any], xray_bin: str) -> Option
             tmp_path = tf.name
 
         proc = subprocess.Popen(
-            [xray_bin, "-c", tmp_path],
-            stdout=subprocess.DEVNULL,
+            [xray_bin, "run", "-c", tmp_path],
+            stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
         )
         time.sleep(0.45)
         if proc.poll() is not None:
-            err_out = (proc.stderr.read() if proc.stderr else "").strip()
-            log_xray_debug(f"xray exited early ({outbound.get('protocol')}): {err_out[:160]}")
+            out_txt = (proc.stdout.read() if proc.stdout else "").strip()
+            err_txt = (proc.stderr.read() if proc.stderr else "").strip()
+            log_xray_debug(f"exited early ({outbound.get('protocol')}): {(err_txt or out_txt)[:160]}")
             return None
 
         proxies = {
@@ -508,7 +510,7 @@ def measure_xray_real_ping_ms(outbound: Dict[str, Any], xray_bin: str) -> Option
                 pass
 
 
-# ==================== مرحله ۳: ذخیره خروجی ====================
+# ==================== مرحله ۳: جایگزینی کامل فایل خروجی ====================
 def save_healthy_configs(ranked_links: List[Tuple[str, float]], output_path: str = OUTPUT_FILE) -> None:
     tmp_path = f"{output_path}.{os.getpid()}.tmp"
     try:
@@ -527,7 +529,7 @@ def save_healthy_configs(ranked_links: List[Tuple[str, float]], output_path: str
 
 def main() -> None:
     print("=" * 60)
-    print(f"🔄 شروع فرآیند پالایش و تست واقعی - {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
+    print(f"🔄 شروع فرآیند پالایش و جایگزینی کانفیگ‌ها - {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
 
     raw_links: List[str] = []
     for source in PROXY_SOURCES:
@@ -567,11 +569,11 @@ def main() -> None:
     print(f"📡 مرحله ۲-الف (پاسخ سوکت زیر {MAX_PING_MS}ms): {len(socket_passed)} لینک")
 
     xray_bin = shutil.which("xray")
-    final_links: List[Tuple[str, float]] = []
+    xray_verified: List[Tuple[str, float]] = []
 
     if xray_bin:
         candidates = socket_passed[:MAX_XRAY_CANDIDATES]
-        print(f"🛡️ مرحله ۲-ب: تست واقعی Xray روی {len(candidates)} کاندید سریع‌تر...")
+        print(f"🛡️ مرحله ۲-ب: تست Xray روی {len(candidates)} کاندید سریع‌تر...")
         with ThreadPoolExecutor(max_workers=min(MAX_WORKERS, 16)) as executor:
             future_map = {
                 executor.submit(measure_xray_real_ping_ms, outbound, xray_bin): (link, sock_ms)
@@ -583,25 +585,31 @@ def main() -> None:
                 real_ms = future.result()
                 link, sock_ms = future_map[future]
                 if real_ms is not None:
-                    final_links.append((link, real_ms))
+                    xray_verified.append((link, real_ms))
                 elif not STRICT_XRAY_CHECK:
-                    final_links.append((link, sock_ms + 1500.0))
+                    xray_verified.append((link, sock_ms + 1500.0))
 
                 if done % 100 == 0 or done == len(candidates):
-                    print(f"⏳ پیشرفت تست Xray: {done}/{len(candidates)} | تاییدشده واقعی: {len(final_links)}")
-    else:
-        print("⚠️ باینری Xray یافت نشد؛ فقط نتایج سوکت استفاده می‌شود.")
-        final_links = [(link, sock_ms) for link, _, sock_ms in socket_passed]
+                    print(f"⏳ پیشرفت تست Xray: {done}/{len(candidates)} | تاییدشده: {len(xray_verified)}")
 
-    final_links.sort(key=lambda pair: pair[1])
-    selected = final_links[:MAX_SAVED_CONFIGS]
+    if xray_verified:
+        xray_verified.sort(key=lambda pair: pair[1])
+        selected = xray_verified[:MAX_SAVED_CONFIGS]
+        mode_note = "تاییدشده Xray"
+    elif ALLOW_SOCKET_FALLBACK and socket_passed:
+        selected = [(link, sock_ms) for link, _, sock_ms in socket_passed[:MAX_SAVED_CONFIGS]]
+        mode_note = "پالایش‌شده سریع‌ترین سوکت (fallback)"
+    else:
+        selected = []
+        mode_note = "خالی"
+
     save_healthy_configs(selected, OUTPUT_FILE)
 
-    print(f"✅ مرحله ۳: {len(selected)} کانفیگ واقعاً سالم در {OUTPUT_FILE} ذخیره شد.")
+    print(f"✅ مرحله ۳: {len(selected)} کانفیگ ({mode_note}) جایگزین قبلی‌ها در {OUTPUT_FILE} شد.")
     if selected:
-        print(f"⚡ بهترین پینگ واقعی: {selected[0][1]} ms | بیشترین پینگ منتخب: {selected[-1][1]} ms")
+        print(f"⚡ بهترین پینگ: {selected[0][1]} ms | بیشترین پینگ منتخب: {selected[-1][1]} ms")
     else:
-        print("⚠️ هیچ کانفیگی تست واقعی را پاس نکرد؛ فایل خالی ماند تا کانفیگ بدون پینگ ارسال نشود.")
+        print("⚠️ هیچ کانفیگی ذخیره نشد.")
     print("=" * 60)
 
 
