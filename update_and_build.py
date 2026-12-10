@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """
-جمع‌آوری کانفیگ‌ها، پالایش با اولویت کیفیت، نام‌گذاری به اسم کانال و جایگزینی کامل texts.txt
+آپدیت خودکار کانفیگ‌ها هر ۲ ساعت یک‌بار:
+پالایش با اولویت کیفیت، تغییر نام همه کانفیگ‌ها به @v2reyonline و جایگزینی کامل texts.txt
 """
 
 import os
@@ -28,7 +29,7 @@ PROXY_SOURCES = [
     "https://raw.githubusercontent.com/barry-far/V2ray-Config/main/All_Configs_Sub.txt",
 ]
 
-CHANNEL_TAG = os.environ.get("CHANNEL_TAG", "@YourChannelUsername").strip()
+CHANNEL_TAG = os.environ.get("CHANNEL_TAG", "@v2reyonline").strip()
 OUTPUT_FILE = os.environ.get("OUTPUT_FILE", "texts.txt").strip()
 MAX_WORKERS = int(os.environ.get("TEST_WORKERS", "35"))
 CONNECT_TIMEOUT = float(os.environ.get("CONNECT_TIMEOUT", "4.0"))
@@ -109,7 +110,7 @@ def normalize_link_key(link: str) -> str:
 
 def rename_config_to_channel(link: str, channel_name: str, index: Optional[int] = None) -> str:
     cleaned = link.strip()
-    base_label = channel_name.strip() or "@Channel"
+    base_label = channel_name.strip() or "@v2reyonline"
     final_label = f"{base_label} | {index}" if index is not None else base_label
     lower = cleaned.lower()
 
