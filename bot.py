@@ -7,6 +7,7 @@ import json
 import time
 import base64
 import html
+import hashlib
 import urllib.parse
 from datetime import datetime
 from zoneinfo import ZoneInfo
@@ -32,10 +33,10 @@ CONFIG_FILE = os.environ.get("CONFIG_FILE", "texts.txt").strip()
 MAX_LINES = int(os.environ.get("MAX_LINES", "3"))
 MAX_RETRIES = int(os.environ.get("MAX_RETRIES", "3"))
 REQUEST_TIMEOUT = int(os.environ.get("REQUEST_TIMEOUT", "30"))
-LOOP_CONFIGS = os.environ.get("LOOP_CONFIGS", "true").strip().lower() in ("1", "true", "yes")
+LOOP_CONFIGS = os.environ.get("LOOP_CONFIGS", "false").strip().lower() in ("1", "true", "yes")
 
 POST_NAME = os.environ.get("POST_NAME", "@v2reyonline").strip()
-UPDATE_TEXT = os.environ.get("UPDATE_TEXT", "✓ هر ۳۰ دقیقه آپدیت").strip()
+UPDATE_TEXT = os.environ.get("UPDATE_TEXT", "✓ هر 2 ساعت یکبار آپدیت").strip()
 
 TEHRAN_TIMEZONE = ZoneInfo("Asia/Tehran")
 
@@ -79,48 +80,68 @@ print("✅ تنظیمات تلگرام صحیح است.")
 
 
 # ==================================================
-# خواندن و ذخیره امن شمارنده
+# خواندن و ذخیره امن شمارنده (همراه با تشخیص تغییر لیست و جلوگیری از تکرار)
 # ==================================================
 
-def read_last_line() -> int:
+def compute_configs_sig(lines: list[str]) -> str:
+    return hashlib.sha256("\n".join(lines).encode("utf-8")).hexdigest()[:16]
+
+
+def read_state(current_sig: str) -> tuple[int, int]:
     try:
         with open(STATE_FILE, "r", encoding="utf-8") as file:
             content = file.read().strip()
 
         if not content:
-            return 0
+            return 0, 1
 
+        # فرمت جدید: sig|offset|post_counter
+        if "|" in content:
+            parts = content.split("|")
+            saved_sig = parts[0].strip()
+            offset = int(parts[1]) if len(parts) > 1 and parts[1].strip().isdigit() else 0
+            post_counter = int(parts[2]) if len(parts) > 2 and parts[2].strip().isdigit() else 1
+
+            if saved_sig != current_sig:
+                print("🆕 لیست کانفیگ‌ها تغییر کرده است؛ شمارنده موقعیت از 0 شروع می‌شود.")
+                return 0, post_counter
+
+            if offset < 0:
+                return 0, post_counter
+            return offset, post_counter
+
+        # سازگاری با فرمت قدیمی که فقط یک عدد در last_line.txt بود
         number = int(content)
         if number < 0:
             print("⚠️ مقدار منفی در فایل شمارنده یافت شد؛ روی 0 تنظیم می‌شود.")
-            return 0
-
-        return number
+            return 0, 1
+        post_counter = (number // MAX_LINES) + 1
+        return number, post_counter
 
     except FileNotFoundError:
         print(f"⚠️ فایل {STATE_FILE} وجود ندارد. شروع از کانفیگ اول (0).")
-        return 0
+        return 0, 1
 
     except ValueError as error:
         print(f"⚠️ محتوای نامعتبر در {STATE_FILE} ({error}). شروع از 0.")
-        return 0
+        return 0, 1
 
     except Exception as error:
         print(f"❌ خطا در خواندن شمارنده: {error}")
         raise
 
 
-def save_last_line(number: int) -> None:
+def save_state(offset: int, post_counter: int, sig: str) -> None:
     temporary_file = f"{STATE_FILE}.{os.getpid()}.tmp"
 
     try:
         with open(temporary_file, "w", encoding="utf-8") as file:
-            file.write(str(number))
+            file.write(f"{sig}|{offset}|{post_counter}")
             file.flush()
             os.fsync(file.fileno())
 
         os.replace(temporary_file, STATE_FILE)
-        print(f"💾 شمارنده جدید ذخیره شد: {number}")
+        print(f"💾 شمارنده جدید ذخیره شد: موقعیت {offset} | شماره پست {post_counter}")
 
     except Exception:
         if os.path.exists(temporary_file):
@@ -255,13 +276,15 @@ def build_message(lines: list[str], post_number: int) -> str:
     time_text = shamsi.strftime("%H:%M")
 
     safe_lines = [html.escape(line) for line in lines]
+    configs_count = len(lines)
 
     message = (
         f"🎯 <b>post #{post_number}</b>  "
         f"🕐 <b>{time_text}</b>  "
         f"📅 <b>{date_text}</b>\n\n"
         f"<pre>" + "\n".join(safe_lines) + "</pre>\n\n"
-        f"⚡ <b>Fresh configs drop every 30 minutes — stay tuned!</b>\n\n"
+        f"⚡ <b>Fresh configs drop every 2 hours — stay tuned!</b>\n"
+        f"📦 <b>Configs: {configs_count}</b>\n\n"
         f"{html.escape(POST_NAME.upper())}"
     )
     return message
@@ -345,7 +368,6 @@ def send_telegram(message: str) -> bool:
 def main() -> None:
     print("\n🔍 بررسی فایل‌ها...")
 
-    last_line = read_last_line()
     all_lines = read_configs()
     total_lines = len(all_lines)
 
@@ -353,20 +375,23 @@ def main() -> None:
         print("⚠️ هیچ کانفیگی در فایل یافت نشد. کاری برای ارسال نیست.")
         return
 
+    current_sig = compute_configs_sig(all_lines)
+    last_line, post_number = read_state(current_sig)
+
     print(f"📌 آخرین موقعیت ارسال: {last_line}")
     print(f"📄 کل کانفیگ‌ها: {total_lines}")
 
     if last_line > total_lines:
-        print("⚠️ شمارنده از تعداد کل کانفیگ‌ها بیشتر است (احتمالاً فایل کوتاه‌تر شده).")
+        print("⚠️ شمارنده از تعداد کل کانفیگ‌ها بیشتر است؛ روی 0 تنظیم می‌شود.")
         last_line = 0
-        save_last_line(0)
+        save_state(0, post_number, current_sig)
 
     if last_line == total_lines:
         if LOOP_CONFIGS:
             print("🔄 به انتهای لیست رسیدیم؛ بازگشت به ابتدای لیست (0).")
             last_line = 0
         else:
-            print("🎉 تمام کانفیگ‌ها ارسال شده‌اند و LOOP_CONFIGS غیرفعال است.")
+            print("🎉 تمام کانفیگ‌های این لیست ارسال شده‌اند و ارسال تکراری انجام نمی‌شود.")
             return
 
     end_line = min(last_line + MAX_LINES, total_lines)
@@ -380,10 +405,8 @@ def main() -> None:
         fixed_link = fix_and_modify_link(original_link, index)
         processed_lines.append(fixed_link)
 
-    post_number = (last_line // MAX_LINES) + 1
     message = build_message(processed_lines, post_number)
 
-    # اگر طول پیام زیاد بود، تعداد کانفیگ‌های این پست را کم می‌کنیم تا جا شود
     while len(processed_lines) > 1 and telegram_utf16_length(message) > 4096:
         print("⚠️ پیام طولانی شد؛ یک کانفیگ از این دسته به پست بعدی منتقل می‌شود.")
         processed_lines.pop()
@@ -397,7 +420,7 @@ def main() -> None:
         sys.exit(1)
 
     new_position = last_line + len(processed_lines)
-    save_last_line(new_position)
+    save_state(new_position, post_number + 1, current_sig)
 
     print("\n" + "=" * 50)
     print("🎉 عملیات با موفقیت انجام شد.")
