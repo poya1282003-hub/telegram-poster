@@ -12,6 +12,7 @@ import socket
 import shutil
 import subprocess
 import tempfile
+import threading
 import urllib.parse
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
@@ -26,15 +27,13 @@ PROXY_SOURCES = [
     "https://raw.githubusercontent.com/ermaozi/get_subscribe/main/subscribe/v2ray.txt",
     "https://raw.githubusercontent.com/Pawdroid/Free-servers/main/sub",
     "https://raw.githubusercontent.com/barry-far/V2ray-Config/main/All_Configs_Sub.txt",
-    "https://raw.githubusercontent.com/Epodonios/v2ray-configs/main/All_Configs_Sub.txt",
-    "https://raw.githubusercontent.com/yebekhe/TVC/main/subscriptions/xray/normal/mix",
 ]
 
 OUTPUT_FILE = os.environ.get("OUTPUT_FILE", "texts.txt").strip()
 MAX_WORKERS = int(os.environ.get("TEST_WORKERS", "35"))
-CONNECT_TIMEOUT = float(os.environ.get("CONNECT_TIMEOUT", "3.0"))
-MAX_PING_MS = float(os.environ.get("MAX_PING_MS", "2800"))
-MAX_XRAY_CANDIDATES = int(os.environ.get("MAX_XRAY_CANDIDATES", "700"))
+CONNECT_TIMEOUT = float(os.environ.get("CONNECT_TIMEOUT", "4.0"))
+MAX_PING_MS = float(os.environ.get("MAX_PING_MS", "3500"))
+MAX_XRAY_CANDIDATES = int(os.environ.get("MAX_XRAY_CANDIDATES", "500"))
 MAX_SAVED_CONFIGS = int(os.environ.get("MAX_SAVED_CONFIGS", "100"))
 STRICT_XRAY_CHECK = os.environ.get("STRICT_XRAY", "true").strip().lower() in ("1", "true", "yes")
 TEST_URL = os.environ.get("TEST_URL", "http://cp.cloudflare.com/generate_204").strip()
@@ -48,6 +47,17 @@ VALID_SS_METHODS = {
     "2022-blake3-aes-256-gcm",
     "2022-blake3-chacha20-poly1305",
 }
+
+_DEBUG_LOCK = threading.Lock()
+_DEBUG_ERRORS_SHOWN = 0
+
+
+def log_xray_debug(msg: str) -> None:
+    global _DEBUG_ERRORS_SHOWN
+    with _DEBUG_LOCK:
+        if _DEBUG_ERRORS_SHOWN < 8:
+            _DEBUG_ERRORS_SHOWN += 1
+            print(f"🔎 نمونه خطای Xray: {msg}")
 
 
 # ==================== ابزارهای کمکی ====================
@@ -142,10 +152,6 @@ def fetch_proxies_from_source(url: str) -> List[str]:
 
 
 def build_xray_outbound(link: str) -> Optional[Tuple[Dict[str, Any], str, int]]:
-    """
-    هم ساختار و کیفیت کانفیگ را می‌سنجد و هم خروجی استاندارد Xray + (host, port) را برمی‌گرداند.
-    اگر کانفیگ ناقص یا بی‌کیفیت باشد None برمی‌گرداند.
-    """
     cleaned = link.strip()
     lower = cleaned.lower()
     if not lower.startswith(SUPPORTED_SCHEMES):
@@ -175,7 +181,6 @@ def build_xray_outbound(link: str) -> Optional[Tuple[Dict[str, Any], str, int]]:
             ws_host = str(data.get("host", "")).strip()
             sni = str(data.get("sni", "")).strip()
 
-            # فیلتر کیفی: در WS + TLS اگر هم host و هم sni خالی باشد و آدرس IP باشد، کانفیگ عملاً ناقص است
             if network == "ws" and security == "tls" and not ws_host and not sni and is_ip_address(host):
                 return None
 
@@ -442,7 +447,7 @@ def measure_socket_ping_ms(host: str, port: int, timeout: float = CONNECT_TIMEOU
 def measure_xray_real_ping_ms(outbound: Dict[str, Any], xray_bin: str) -> Optional[float]:
     local_port = find_free_port()
     xray_cfg = {
-        "log": {"loglevel": "none"},
+        "log": {"loglevel": "error"},
         "inbounds": [{
             "listen": "127.0.0.1",
             "port": local_port,
@@ -462,10 +467,13 @@ def measure_xray_real_ping_ms(outbound: Dict[str, Any], xray_bin: str) -> Option
         proc = subprocess.Popen(
             [xray_bin, "-c", tmp_path],
             stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            text=True,
         )
-        time.sleep(0.25)
+        time.sleep(0.45)
         if proc.poll() is not None:
+            err_out = (proc.stderr.read() if proc.stderr else "").strip()
+            log_xray_debug(f"xray exited early ({outbound.get('protocol')}): {err_out[:160]}")
             return None
 
         proxies = {
@@ -478,8 +486,10 @@ def measure_xray_real_ping_ms(outbound: Dict[str, Any], xray_bin: str) -> Option
 
         if resp.status_code in (200, 204) and elapsed_ms <= MAX_PING_MS:
             return round(elapsed_ms, 1)
+        log_xray_debug(f"status={resp.status_code} elapsed={elapsed_ms:.0f}ms ({outbound.get('protocol')})")
         return None
-    except Exception:
+    except Exception as e:
+        log_xray_debug(f"{outbound.get('protocol')}: {type(e).__name__}: {str(e)[:120]}")
         return None
     finally:
         if proc is not None:
@@ -523,7 +533,6 @@ def main() -> None:
     for source in PROXY_SOURCES:
         raw_links.extend(fetch_proxies_from_source(source))
 
-    # حذف تکراری‌ها بر اساس بدنه اصلی کانفیگ (بدون تگ انتها)
     deduped: Dict[str, str] = {}
     for link in raw_links:
         key = normalize_link_key(link)
@@ -542,7 +551,6 @@ def main() -> None:
 
     print(f"🧩 مرحله ۱ (ساختار و کیفیت معتبر): {len(parsed_items)} لینک از {len(unique_raw)}")
 
-    # مرحله ۲-الف: غربال سریع پورت/سوکت
     socket_passed: List[Tuple[str, Dict[str, Any], float]] = []
     with ThreadPoolExecutor(max_workers=MAX_WORKERS) as executor:
         future_map = {
@@ -564,7 +572,7 @@ def main() -> None:
     if xray_bin:
         candidates = socket_passed[:MAX_XRAY_CANDIDATES]
         print(f"🛡️ مرحله ۲-ب: تست واقعی Xray روی {len(candidates)} کاندید سریع‌تر...")
-        with ThreadPoolExecutor(max_workers=min(MAX_WORKERS, 25)) as executor:
+        with ThreadPoolExecutor(max_workers=min(MAX_WORKERS, 16)) as executor:
             future_map = {
                 executor.submit(measure_xray_real_ping_ms, outbound, xray_bin): (link, sock_ms)
                 for link, outbound, sock_ms in candidates
