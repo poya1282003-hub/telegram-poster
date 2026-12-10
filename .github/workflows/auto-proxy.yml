@@ -1,26 +1,25 @@
-name: "Update Proxies Only"
+name: Auto Update Proxies Every Hour
 
 on:
   schedule:
-    - cron: "5,35 * * * *"
+    - cron: "0 * * * *"
   workflow_dispatch:
+
+concurrency:
+  group: auto-proxy-${{ github.ref }}
+  cancel-in-progress: false
 
 permissions:
   contents: write
 
-concurrency:
-  group: proxy-updater
-  cancel-in-progress: false
-
 jobs:
   update:
     runs-on: ubuntu-latest
-
     steps:
-      - name: Checkout
+      - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Setup Python
+      - name: Set up Python
         uses: actions/setup-python@v5
         with:
           python-version: "3.10"
@@ -30,36 +29,37 @@ jobs:
           python -m pip install --upgrade pip
           pip install requests jdatetime
 
-      - name: Install Xray
+      - name: Install Xray-core
         run: |
           curl -sSL -o /tmp/xray.zip https://github.com/XTLS/Xray-core/releases/latest/download/Xray-linux-64.zip
-          unzip -q /tmp/xray.zip -d /tmp/xray_bin
+          unzip -o /tmp/xray.zip xray -d /tmp/xray_bin
           sudo mv /tmp/xray_bin/xray /usr/local/bin/xray
           sudo chmod +x /usr/local/bin/xray
           xray version
 
-      - name: Update and test proxies
+      - name: Run update_and_build.py
         env:
-          USE_XRAY: "true"
-          STRICT_XRAY: "true"
+          OUTPUT_FILE: texts.txt
           TEST_WORKERS: "35"
-          CONNECT_TIMEOUT: "2.5"
-          MAX_PING_MS: "2800"
+          CONNECT_TIMEOUT: "4.0"
+          MAX_PING_MS: "3500"
+          MAX_XRAY_CANDIDATES: "500"
           MAX_SAVED_CONFIGS: "100"
+          STRICT_XRAY: "true"
+          SOCKET_FALLBACK: "true"
         run: python update_and_build.py
 
       - name: Commit and push changes
         run: |
           git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
-
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add texts.txt
-
-          if ! git diff --cached --quiet; then
-            git commit -m "Auto update healthy proxies $(date '+%Y-%m-%d %H:%M')"
-            git pull --rebase --autostash origin main
-            git push
-            echo "Changes pushed successfully"
-          else
+          if git diff --staged --quiet; then
             echo "No changes to commit"
+          else
+            git commit -m "Auto replace proxies $(date -u +'%Y-%m-%d %H:%M UTC')"
+            git fetch origin main
+            git rebase -X ours origin/main || git rebase --abort
+            git push origin main
+            echo "Changes pushed successfully"
           fi
