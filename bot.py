@@ -261,7 +261,7 @@ def build_message(lines: list[str], post_number: int) -> str:
         f"🕐 <b>{time_text}</b>  "
         f"📅 <b>{date_text}</b>\n\n"
         f"<pre>" + "\n".join(safe_lines) + "</pre>\n\n"
-        f"🔄 هر ۳۰ دقیقه پست جدید\n\n"
+        f"⚡ <b>Fresh configs drop every 30 minutes — stay tuned!</b>\n\n"
         f"{html.escape(POST_NAME.upper())}"
     )
     return message
