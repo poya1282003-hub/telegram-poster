@@ -30,7 +30,19 @@ jobs:
           python -m pip install --upgrade pip
           pip install requests jdatetime
 
-      - name: Update proxies
+      - name: Install Xray
+        run: |
+          curl -sSL -o /tmp/xray.zip https://github.com/XTLS/Xray-core/releases/latest/download/Xray-linux-64.zip
+          unzip -q /tmp/xray.zip -d /tmp/xray_bin
+          sudo mv /tmp/xray_bin/xray /usr/local/bin/xray
+          sudo chmod +x /usr/local/bin/xray
+          xray version
+
+      - name: Update and test proxies
+        env:
+          USE_XRAY: "true"
+          TEST_WORKERS: "25"
+          MAX_SAVED_CONFIGS: "150"
         run: python update_and_build.py
 
       - name: Commit and push changes
@@ -38,10 +50,10 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
 
-          git add texts.txt config.json
+          git add texts.txt
 
           if ! git diff --cached --quiet; then
-            git commit -m "Auto update $(date '+%Y-%m-%d %H:%M')"
+            git commit -m "Auto update healthy proxies $(date '+%Y-%m-%d %H:%M')"
             git pull --rebase --autostash origin main
             git push
             echo "Changes pushed successfully"
