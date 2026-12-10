@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-اسکریپت جمع‌آوری، پالایش کیفی با اولویت کانفیگ‌های استاندارد، تست و جایگزینی texts.txt
+جمع‌آوری کانفیگ‌ها، پالایش با اولویت کیفیت، نام‌گذاری به اسم کانال و جایگزینی کامل texts.txt
 """
 
 import os
@@ -20,7 +20,6 @@ from typing import List, Dict, Any, Optional, Tuple
 
 import requests
 
-# ==================== منابع و تنظیمات ====================
 PROXY_SOURCES = [
     "https://raw.githubusercontent.com/mahdibland/ShadowsocksAggregator/master/sub/sub_merge.txt",
     "https://raw.githubusercontent.com/freefq/free/master/v2",
@@ -29,12 +28,13 @@ PROXY_SOURCES = [
     "https://raw.githubusercontent.com/barry-far/V2ray-Config/main/All_Configs_Sub.txt",
 ]
 
+CHANNEL_TAG = os.environ.get("CHANNEL_TAG", "@YourChannelUsername").strip()
 OUTPUT_FILE = os.environ.get("OUTPUT_FILE", "texts.txt").strip()
 MAX_WORKERS = int(os.environ.get("TEST_WORKERS", "35"))
 CONNECT_TIMEOUT = float(os.environ.get("CONNECT_TIMEOUT", "4.0"))
 MAX_PING_MS = float(os.environ.get("MAX_PING_MS", "3500"))
 MAX_XRAY_CANDIDATES = int(os.environ.get("MAX_XRAY_CANDIDATES", "500"))
-MAX_SAVED_CONFIGS = int(os.environ.get("MAX_SAVED_CONFIGS", "50"))
+MAX_SAVED_CONFIGS = int(os.environ.get("MAX_SAVED_CONFIGS", "100"))
 STRICT_XRAY_CHECK = os.environ.get("STRICT_XRAY", "true").strip().lower() in ("1", "true", "yes")
 ALLOW_SOCKET_FALLBACK = os.environ.get("SOCKET_FALLBACK", "true").strip().lower() in ("1", "true", "yes")
 TEST_URL = os.environ.get("TEST_URL", "http://cp.cloudflare.com/generate_204").strip()
@@ -53,7 +53,6 @@ def log_xray_debug(msg: str) -> None:
             print(f"🔎 تشخیص تست Xray: {msg}")
 
 
-# ==================== ابزارهای کمکی ====================
 def fix_b64_padding(s: str) -> str:
     s = s.strip()
     return s + ("=" * (-len(s) % 4))
@@ -108,6 +107,31 @@ def normalize_link_key(link: str) -> str:
     return link.split("#", 1)[0].strip()
 
 
+def rename_config_to_channel(link: str, channel_name: str, index: Optional[int] = None) -> str:
+    cleaned = link.strip()
+    base_label = channel_name.strip() or "@Channel"
+    final_label = f"{base_label} | {index}" if index is not None else base_label
+    lower = cleaned.lower()
+
+    if lower.startswith("vmess://"):
+        try:
+            b64_part = cleaned[len("vmess://"):].split("#", 1)[0].strip()
+            decoded_str = base64.urlsafe_b64decode(fix_b64_padding(b64_part)).decode("utf-8")
+            data = json.loads(decoded_str)
+            if isinstance(data, dict):
+                data["ps"] = final_label
+                new_b64 = base64.b64encode(
+                    json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+                ).decode("utf-8")
+                return f"vmess://{new_b64}"
+        except Exception:
+            pass
+
+    body_without_tag = cleaned.split("#", 1)[0].strip()
+    encoded_tag = urllib.parse.quote(final_label, safe="")
+    return f"{body_without_tag}#{encoded_tag}"
+
+
 def compute_quality_penalty_ms(
     protocol: str,
     port: int,
@@ -117,10 +141,6 @@ def compute_quality_penalty_ms(
     sni: str,
     ws_host: str,
 ) -> float:
-    """
-    جریمه زمانی (میلی‌ثانیه) برای اولویت دادن به کانفیگ‌های استانداردتر و باکیفیت‌تر.
-    عدد کمتر = اولویت بالاتر.
-    """
     penalty = 0.0
     if protocol == "vless":
         penalty -= 200.0
@@ -153,7 +173,6 @@ def compute_quality_penalty_ms(
     return penalty
 
 
-# ==================== مرحله ۱: دریافت و پالایش با اولویت کیفیت ====================
 def extract_raw_links(text: str) -> List[str]:
     pattern = r"(?:vless|vmess|trojan)://[^\s<>\"']+"
     matches = re.findall(pattern, text, flags=re.IGNORECASE)
@@ -248,7 +267,6 @@ def build_quality_outbound(link: str) -> Optional[Tuple[Dict[str, Any], str, int
             sni = str(data.get("sni", "")).strip()
             path = str(data.get("path") or "/").strip()
 
-            # رد کردن کانفیگ‌های بدون TLS روی پورت‌های ناامن یا WS+TLS بدون host/sni
             if security == "none" and port in (80, 8080, 8880):
                 return None
             if network == "ws" and security == "tls" and not ws_host and not sni:
@@ -430,7 +448,6 @@ def build_quality_outbound(link: str) -> Optional[Tuple[Dict[str, Any], str, int
     return None
 
 
-# ==================== مرحله ۲: تست سوکت و تست Xray ====================
 def measure_socket_ping_ms(host: str, port: int, timeout: float = CONNECT_TIMEOUT) -> Optional[float]:
     try:
         addr_info = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
@@ -525,13 +542,17 @@ def measure_xray_real_ping_ms(outbound: Dict[str, Any], xray_bin: str) -> Option
                 pass
 
 
-# ==================== مرحله ۳: جایگزینی کامل فایل خروجی ====================
-def save_healthy_configs(ranked_links: List[Tuple[str, float]], output_path: str = OUTPUT_FILE) -> None:
+def save_healthy_configs(
+    ranked_links: List[Tuple[str, float]],
+    output_path: str = OUTPUT_FILE,
+    channel_tag: str = CHANNEL_TAG,
+) -> None:
     tmp_path = f"{output_path}.{os.getpid()}.tmp"
     try:
         with open(tmp_path, "w", encoding="utf-8") as f:
-            for link, _ in ranked_links:
-                f.write(link + "\n")
+            for idx, (link, _) in enumerate(ranked_links, start=1):
+                renamed = rename_config_to_channel(link, channel_tag, index=idx)
+                f.write(renamed + "\n")
         os.replace(tmp_path, output_path)
     except Exception:
         if os.path.exists(tmp_path):
@@ -544,7 +565,7 @@ def save_healthy_configs(ranked_links: List[Tuple[str, float]], output_path: str
 
 def main() -> None:
     print("=" * 60)
-    print(f"🔄 شروع فرآیند پالایش با اولویت کیفیت - {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
+    print(f"🔄 شروع آپدیت و پالایش کانفیگ‌ها ({CHANNEL_TAG}) - {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
 
     raw_links: List[str] = []
     for source in PROXY_SOURCES:
@@ -580,7 +601,6 @@ def main() -> None:
                 link, outbound, penalty = future_map[future]
                 socket_passed.append((link, outbound, ms, penalty))
 
-    # مرتب‌سازی بر اساس پینگ سوکت + امتیاز کیفی
     socket_passed.sort(key=lambda x: x[2] + x[3])
     print(f"📡 مرحله ۲-الف (پاسخ سوکت معتبر): {len(socket_passed)} لینک")
 
@@ -619,13 +639,9 @@ def main() -> None:
         selected = []
         mode_note = "خالی"
 
-    save_healthy_configs(selected, OUTPUT_FILE)
+    save_healthy_configs(selected, OUTPUT_FILE, CHANNEL_TAG)
 
-    print(f"✅ مرحله ۳: {len(selected)} کانفیگ ({mode_note}) جایگزین قبلی‌ها در {OUTPUT_FILE} شد.")
-    if selected:
-        print(f"⚡ بهترین امتیاز/پینگ: {round(selected[0][1], 1)} | بیشترین منتخب: {round(selected[-1][1], 1)}")
-    else:
-        print("⚠️ هیچ کانفیگی ذخیره نشد.")
+    print(f"✅ مرحله ۳: {len(selected)} کانفیگ با نام «{CHANNEL_TAG}» ({mode_note}) جایگزین قبلی‌ها در {OUTPUT_FILE} شد.")
     print("=" * 60)
 
 
