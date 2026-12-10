@@ -41,10 +41,10 @@ jobs:
       - name: Update and test proxies
         env:
           USE_XRAY: "true"
-          STRICT_XRAY: "false"
+          STRICT_XRAY: "true"
           TEST_WORKERS: "35"
           CONNECT_TIMEOUT: "2.5"
-          MAX_PING_MS: "2000"
+          MAX_PING_MS: "2800"
           MAX_SAVED_CONFIGS: "100"
         run: python update_and_build.py
 
