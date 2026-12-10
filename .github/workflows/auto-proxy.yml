@@ -2,7 +2,7 @@ name: "Update Proxies Only"
 
 on:
   schedule:
-    - cron: "*/30 * * * *"
+    - cron: "5,35 * * * *"
   workflow_dispatch:
 
 permissions:
@@ -41,8 +41,11 @@ jobs:
       - name: Update and test proxies
         env:
           USE_XRAY: "true"
-          TEST_WORKERS: "25"
-          MAX_SAVED_CONFIGS: "150"
+          STRICT_XRAY: "true"
+          TEST_WORKERS: "35"
+          CONNECT_TIMEOUT: "2.5"
+          MAX_PING_MS: "2000"
+          MAX_SAVED_CONFIGS: "100"
         run: python update_and_build.py
 
       - name: Commit and push changes
