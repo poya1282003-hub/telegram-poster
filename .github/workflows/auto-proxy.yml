@@ -1,4 +1,4 @@
-name: Auto Update Proxies Every Hour
+name: Hourly Auto Update and Post to Telegram
 
 on:
   schedule:
@@ -6,14 +6,14 @@ on:
   workflow_dispatch:
 
 concurrency:
-  group: auto-proxy-${{ github.ref }}
+  group: hourly-proxy-telegram-${{ github.ref }}
   cancel-in-progress: false
 
 permissions:
   contents: write
 
 jobs:
-  update:
+  update-and-post:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -37,29 +37,39 @@ jobs:
           sudo chmod +x /usr/local/bin/xray
           xray version
 
-      - name: Run update_and_build.py
+      - name: Update and filter proxies
         env:
           OUTPUT_FILE: texts.txt
+          CHANNEL_TAG: "@YourChannelUsername"
           TEST_WORKERS: "35"
           CONNECT_TIMEOUT: "4.0"
           MAX_PING_MS: "3500"
           MAX_XRAY_CANDIDATES: "500"
-          MAX_SAVED_CONFIGS: "100"
+          MAX_SAVED_CONFIGS: "60"
           STRICT_XRAY: "true"
           SOCKET_FALLBACK: "true"
         run: python update_and_build.py
 
-      - name: Commit and push changes
+      - name: Commit and push updated texts.txt
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add texts.txt
           if git diff --staged --quiet; then
-            echo "No changes to commit"
+            echo "No changes to texts.txt"
           else
-            git commit -m "Auto replace proxies $(date -u +'%Y-%m-%d %H:%M UTC')"
+            git commit -m "Hourly proxy update $(date -u +'%Y-%m-%d %H:%M UTC')"
             git fetch origin main
             git rebase -X ours origin/main || git rebase --abort
             git push origin main
-            echo "Changes pushed successfully"
+            echo "Pushed texts.txt successfully"
           fi
+
+      - name: Send config batches to Telegram channel
+        env:
+          OUTPUT_FILE: texts.txt
+          CHANNEL_TAG: "@YourChannelUsername"
+          CONFIGS_PER_POST: "15"
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHANNEL_ID: ${{ secrets.TELEGRAM_CHANNEL_ID }}
+        run: python send_to_telegram.py
