@@ -91,4 +91,13 @@ def try_decode_base64_blob(text: str) -> str:
     compact = "".join(text.strip().split())
     if not compact or len(compact) < 32:
         return ""
-    if not re.fullmatch(r"[A-Za-z0-9+/=_-
+    if not re.fullmatch(r"[A-Za-z0-9+/=_-]+", compact):
+        return ""
+    try:
+        raw = base64.urlsafe_b64decode(fix_b64_padding(compact))
+        decoded = raw.decode("utf-8", errors="ignore")
+        if "://" in decoded:
+            return decoded
+    except Exception:
+        pass
+    return ""
