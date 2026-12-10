@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-اسکریپت سه‌مرحله‌ای جمع‌آوری، اعتبارسنجی ساختار، تست واقعی با Xray و ذخیره کانفیگ‌ها در texts.txt
+اسکریپت پیشرفته جمع‌آوری، پالایش ساختاری و کیفی، و تست واقعی اتصال با هسته Xray
 """
 
 import os
@@ -19,36 +19,35 @@ from typing import List, Dict, Any, Optional, Tuple
 
 import requests
 
-# ==================== تنظیمات ====================
+# ==================== منابع و تنظیمات ====================
 PROXY_SOURCES = [
     "https://raw.githubusercontent.com/mahdibland/ShadowsocksAggregator/master/sub/sub_merge.txt",
     "https://raw.githubusercontent.com/freefq/free/master/v2",
     "https://raw.githubusercontent.com/ermaozi/get_subscribe/main/subscribe/v2ray.txt",
-    "https://raw.githubusercontent.com/aiboboxx/v2rayfree/main/v2",
     "https://raw.githubusercontent.com/Pawdroid/Free-servers/main/sub",
+    "https://raw.githubusercontent.com/barry-far/V2ray-Config/main/All_Configs_Sub.txt",
+    "https://raw.githubusercontent.com/Epodonios/v2ray-configs/main/All_Configs_Sub.txt",
+    "https://raw.githubusercontent.com/yebekhe/TVC/main/subscriptions/xray/normal/mix",
 ]
 
 OUTPUT_FILE = os.environ.get("OUTPUT_FILE", "texts.txt").strip()
-MAX_WORKERS = int(os.environ.get("TEST_WORKERS", "30"))
-CONNECT_TIMEOUT = float(os.environ.get("CONNECT_TIMEOUT", "3.5"))
-MAX_PING_MS = float(os.environ.get("MAX_PING_MS", "3500"))
-MAX_SAVED_CONFIGS = int(os.environ.get("MAX_SAVED_CONFIGS", "150"))
-USE_XRAY_IF_AVAILABLE = os.environ.get("USE_XRAY", "true").strip().lower() in ("1", "true", "yes")
+MAX_WORKERS = int(os.environ.get("TEST_WORKERS", "35"))
+CONNECT_TIMEOUT = float(os.environ.get("CONNECT_TIMEOUT", "3.0"))
+MAX_PING_MS = float(os.environ.get("MAX_PING_MS", "2800"))
+MAX_XRAY_CANDIDATES = int(os.environ.get("MAX_XRAY_CANDIDATES", "700"))
+MAX_SAVED_CONFIGS = int(os.environ.get("MAX_SAVED_CONFIGS", "100"))
 STRICT_XRAY_CHECK = os.environ.get("STRICT_XRAY", "true").strip().lower() in ("1", "true", "yes")
 TEST_URL = os.environ.get("TEST_URL", "http://cp.cloudflare.com/generate_204").strip()
 
-SUPPORTED_SCHEMES = (
-    "vless://",
-    "vmess://",
-    "trojan://",
-    "ss://",
-    "ssr://",
-    "hysteria://",
-    "hysteria2://",
-    "hy2://",
-    "tuic://",
-    "wireguard://",
-)
+SUPPORTED_SCHEMES = ("vless://", "vmess://", "trojan://", "ss://")
+VALID_SS_METHODS = {
+    "aes-128-gcm",
+    "aes-256-gcm",
+    "chacha20-ietf-poly1305",
+    "2022-blake3-aes-128-gcm",
+    "2022-blake3-aes-256-gcm",
+    "2022-blake3-chacha20-poly1305",
+}
 
 
 # ==================== ابزارهای کمکی ====================
@@ -71,7 +70,22 @@ def is_valid_host(host: Optional[str]) -> bool:
     h = host.strip().strip("[]")
     if not h or len(h) > 253 or any(ch.isspace() for ch in h):
         return False
+    if h in ("127.0.0.1", "0.0.0.0", "localhost", "::1"):
+        return False
     return True
+
+
+def is_ip_address(value: str) -> bool:
+    v = value.strip().strip("[]")
+    try:
+        socket.inet_pton(socket.AF_INET, v)
+        return True
+    except OSError:
+        try:
+            socket.inet_pton(socket.AF_INET6, v)
+            return True
+        except OSError:
+            return False
 
 
 def find_free_port() -> int:
@@ -80,9 +94,13 @@ def find_free_port() -> int:
         return int(s.getsockname()[1])
 
 
-# ==================== مرحله ۱: دریافت و اعتبارسنجی ساختار ====================
+def normalize_link_key(link: str) -> str:
+    return link.split("#", 1)[0].strip()
+
+
+# ==================== مرحله ۱: دریافت و پالایش کیفی ====================
 def extract_raw_links(text: str) -> List[str]:
-    pattern = r"(?:vless|vmess|trojan|ss|ssr|hysteria2?|hy2|tuic|wireguard)://[^\s<>\"']+"
+    pattern = r"(?:vless|vmess|trojan|ss)://[^\s<>\"']+"
     matches = re.findall(pattern, text, flags=re.IGNORECASE)
     return [m.strip() for m in matches if m.strip()]
 
@@ -123,11 +141,12 @@ def fetch_proxies_from_source(url: str) -> List[str]:
         return []
 
 
-def validate_and_extract_endpoint(link: str) -> Optional[Tuple[str, int]]:
+def build_xray_outbound(link: str) -> Optional[Tuple[Dict[str, Any], str, int]]:
+    """
+    هم ساختار و کیفیت کانفیگ را می‌سنجد و هم خروجی استاندارد Xray + (host, port) را برمی‌گرداند.
+    اگر کانفیگ ناقص یا بی‌کیفیت باشد None برمی‌گرداند.
+    """
     cleaned = link.strip()
-    if not cleaned:
-        return None
-
     lower = cleaned.lower()
     if not lower.startswith(SUPPORTED_SCHEMES):
         return None
@@ -137,70 +156,259 @@ def validate_and_extract_endpoint(link: str) -> Optional[Tuple[str, int]]:
             b64_part = cleaned[len("vmess://"):].split("#", 1)[0].strip()
             if not b64_part:
                 return None
-            decoded_str = base64.urlsafe_b64decode(fix_b64_padding(b64_part)).decode("utf-8")
-            data = json.loads(decoded_str)
+            data = json.loads(base64.urlsafe_b64decode(fix_b64_padding(b64_part)).decode("utf-8"))
             if not isinstance(data, dict):
                 return None
 
-            host = str(data.get("add", "")).strip()
-            port = data.get("port")
-            user_id = str(data.get("id", "")).strip()
-            if not user_id or not is_valid_host(host) or not is_valid_port(port):
+            host = str(data.get("add", "")).strip().strip("[]")
+            port = int(data.get("port", 0))
+            uid = str(data.get("id", "")).strip()
+            if not uid or not is_valid_host(host) or not is_valid_port(port):
                 return None
-            return host.strip("[]"), int(port)
+
+            network = str(data.get("net", "tcp")).strip().lower() or "tcp"
+            security = str(data.get("tls", "none")).strip().lower() or "none"
+            if security not in ("tls", "none", ""):
+                return None
+            security = "tls" if security == "tls" else "none"
+
+            ws_host = str(data.get("host", "")).strip()
+            sni = str(data.get("sni", "")).strip()
+
+            # فیلتر کیفی: در WS + TLS اگر هم host و هم sni خالی باشد و آدرس IP باشد، کانفیگ عملاً ناقص است
+            if network == "ws" and security == "tls" and not ws_host and not sni and is_ip_address(host):
+                return None
+
+            effective_sni = sni or ws_host or (host if not is_ip_address(host) else "")
+            if security == "tls" and not effective_sni:
+                return None
+
+            stream: Dict[str, Any] = {"network": network, "security": security}
+            if security == "tls":
+                stream["tlsSettings"] = {
+                    "allowInsecure": True,
+                    "serverName": effective_sni,
+                }
+
+            if network == "ws":
+                headers: Dict[str, str] = {}
+                if ws_host or effective_sni:
+                    headers["Host"] = ws_host or effective_sni
+                stream["wsSettings"] = {
+                    "path": str(data.get("path") or "/"),
+                    "headers": headers,
+                }
+            elif network == "grpc":
+                stream["grpcSettings"] = {
+                    "serviceName": str(data.get("path") or ""),
+                }
+            elif network == "httpupgrade":
+                headers = {}
+                if ws_host or effective_sni:
+                    headers["Host"] = ws_host or effective_sni
+                stream["httpupgradeSettings"] = {
+                    "path": str(data.get("path") or "/"),
+                    "headers": headers,
+                }
+
+            outbound = {
+                "protocol": "vmess",
+                "settings": {
+                    "vnext": [{
+                        "address": host,
+                        "port": port,
+                        "users": [{
+                            "id": uid,
+                            "security": str(data.get("scy") or "auto"),
+                            "level": 0,
+                        }],
+                    }]
+                },
+                "streamSettings": stream,
+                "tag": "proxy",
+            }
+            return outbound, host, port
+
+        parsed = urllib.parse.urlsplit(cleaned)
+        qs = dict(urllib.parse.parse_qsl(parsed.query))
 
         if lower.startswith("vless://"):
-            parsed = urllib.parse.urlsplit(cleaned)
             uuid = urllib.parse.unquote(parsed.username or "").strip()
-            if not uuid or not is_valid_host(parsed.hostname) or not is_valid_port(parsed.port):
+            host = (parsed.hostname or "").strip("[]")
+            port = int(parsed.port or 0)
+            if not uuid or not is_valid_host(host) or not is_valid_port(port):
                 return None
-            return parsed.hostname.strip("[]"), int(parsed.port)
+
+            encryption = qs.get("encryption") or "none"
+            if encryption in ('""', "%22%22"):
+                encryption = "none"
+
+            network = (qs.get("type") or "tcp").strip().lower()
+            security = (qs.get("security") or "none").strip().lower()
+            sni = (qs.get("sni") or "").strip()
+            ws_host = (qs.get("host") or "").strip()
+
+            if network == "ws" and security == "tls" and not ws_host and not sni and is_ip_address(host):
+                return None
+
+            stream = {"network": network, "security": security}
+            if security == "tls":
+                effective_sni = sni or ws_host or (host if not is_ip_address(host) else "")
+                if not effective_sni:
+                    return None
+                stream["tlsSettings"] = {
+                    "allowInsecure": True,
+                    "serverName": effective_sni,
+                }
+            elif security == "reality":
+                pbk = (qs.get("pbk") or "").strip()
+                if not pbk or not sni:
+                    return None
+                stream["realitySettings"] = {
+                    "serverName": sni,
+                    "fingerprint": (qs.get("fp") or "chrome").strip(),
+                    "publicKey": pbk,
+                    "shortId": (qs.get("sid") or "").strip(),
+                    "spiderX": (qs.get("spx") or "/").strip(),
+                }
+
+            if network == "ws":
+                headers = {}
+                if ws_host or sni:
+                    headers["Host"] = ws_host or sni
+                stream["wsSettings"] = {
+                    "path": qs.get("path") or "/",
+                    "headers": headers,
+                }
+            elif network == "grpc":
+                stream["grpcSettings"] = {
+                    "serviceName": qs.get("serviceName") or qs.get("path") or "",
+                }
+            elif network == "httpupgrade":
+                headers = {}
+                if ws_host or sni:
+                    headers["Host"] = ws_host or sni
+                stream["httpupgradeSettings"] = {
+                    "path": qs.get("path") or "/",
+                    "headers": headers,
+                }
+
+            outbound = {
+                "protocol": "vless",
+                "settings": {
+                    "vnext": [{
+                        "address": host,
+                        "port": port,
+                        "users": [{
+                            "id": uuid,
+                            "encryption": encryption,
+                            "flow": (qs.get("flow") or "").strip(),
+                            "level": 0,
+                        }],
+                    }]
+                },
+                "streamSettings": stream,
+                "tag": "proxy",
+            }
+            return outbound, host, port
+
+        if lower.startswith("trojan://"):
+            password = urllib.parse.unquote(parsed.username or "").strip()
+            host = (parsed.hostname or "").strip("[]")
+            port = int(parsed.port or 0)
+            if not password or not is_valid_host(host) or not is_valid_port(port):
+                return None
+
+            network = (qs.get("type") or "tcp").strip().lower()
+            security = (qs.get("security") or "tls").strip().lower()
+            sni = (qs.get("sni") or "").strip()
+            ws_host = (qs.get("host") or "").strip()
+
+            stream = {"network": network, "security": security}
+            if security == "tls":
+                effective_sni = sni or ws_host or (host if not is_ip_address(host) else "")
+                if not effective_sni:
+                    return None
+                stream["tlsSettings"] = {
+                    "allowInsecure": True,
+                    "serverName": effective_sni,
+                }
+
+            if network == "ws":
+                headers = {}
+                if ws_host or sni:
+                    headers["Host"] = ws_host or sni
+                stream["wsSettings"] = {
+                    "path": qs.get("path") or "/",
+                    "headers": headers,
+                }
+            elif network == "grpc":
+                stream["grpcSettings"] = {
+                    "serviceName": qs.get("serviceName") or qs.get("path") or "",
+                }
+
+            outbound = {
+                "protocol": "trojan",
+                "settings": {
+                    "servers": [{
+                        "address": host,
+                        "port": port,
+                        "password": password,
+                        "level": 0,
+                    }]
+                },
+                "streamSettings": stream,
+                "tag": "proxy",
+            }
+            return outbound, host, port
 
         if lower.startswith("ss://"):
             body = cleaned[len("ss://"):].split("#", 1)[0].split("?", 1)[0].strip()
-            if not body:
+            if "@" in body:
+                user_b64, host_part = body.rsplit("@", 1)
+                decoded_user = base64.urlsafe_b64decode(fix_b64_padding(user_b64)).decode("utf-8", errors="ignore")
+                if ":" not in decoded_user:
+                    decoded_user = urllib.parse.unquote(user_b64)
+            else:
+                decoded_all = base64.urlsafe_b64decode(fix_b64_padding(body)).decode("utf-8", errors="ignore")
+                if "@" not in decoded_all:
+                    return None
+                decoded_user, host_part = decoded_all.rsplit("@", 1)
+
+            if ":" not in decoded_user or ":" not in host_part:
                 return None
 
-            if "@" in body:
-                user_part, host_part = body.rsplit("@", 1)
-                if not user_part or ":" not in host_part:
-                    return None
-                host, port_str = host_part.rsplit(":", 1)
-                if not is_valid_host(host) or not is_valid_port(port_str):
-                    return None
-                return host.strip("[]"), int(port_str)
-            else:
-                decoded = base64.urlsafe_b64decode(fix_b64_padding(body)).decode("utf-8", errors="ignore")
-                if "@" not in decoded:
-                    return None
-                _, host_part = decoded.rsplit("@", 1)
-                if ":" not in host_part:
-                    return None
-                host, port_str = host_part.rsplit(":", 1)
-                if not is_valid_host(host) or not is_valid_port(port_str):
-                    return None
-                return host.strip("[]"), int(port_str)
+            method, password = decoded_user.split(":", 1)
+            method = method.strip().lower()
+            if method not in VALID_SS_METHODS or not password:
+                return None
 
-        parsed = urllib.parse.urlsplit(cleaned)
-        if not is_valid_host(parsed.hostname) or not is_valid_port(parsed.port):
-            return None
-        return parsed.hostname.strip("[]"), int(parsed.port)
+            host, port_str = host_part.rsplit(":", 1)
+            host = host.strip().strip("[]")
+            if not is_valid_host(host) or not is_valid_port(port_str):
+                return None
+            port = int(port_str)
+
+            outbound = {
+                "protocol": "shadowsocks",
+                "settings": {
+                    "servers": [{
+                        "address": host,
+                        "port": port,
+                        "method": method,
+                        "password": password,
+                    }]
+                },
+                "tag": "proxy",
+            }
+            return outbound, host, port
 
     except Exception:
         return None
+    return None
 
 
-def filter_valid_structure(links: List[str]) -> List[Tuple[str, str, int]]:
-    valid: List[Tuple[str, str, int]] = []
-    for link in links:
-        endpoint = validate_and_extract_endpoint(link)
-        if endpoint is not None:
-            host, port = endpoint
-            valid.append((link, host, port))
-    return valid
-
-
-# ==================== مرحله ۲: تست اتصال و پینگ ====================
+# ==================== مرحله ۲: تست سوکت و تست واقعی Xray ====================
 def measure_socket_ping_ms(host: str, port: int, timeout: float = CONNECT_TIMEOUT) -> Optional[float]:
     try:
         addr_info = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
@@ -231,162 +439,7 @@ def measure_socket_ping_ms(host: str, port: int, timeout: float = CONNECT_TIMEOU
         return None
 
 
-def build_xray_outbound(link: str) -> Optional[Dict[str, Any]]:
-    lower = link.lower()
-    try:
-        parsed = urllib.parse.urlsplit(link)
-        qs = dict(urllib.parse.parse_qsl(parsed.query))
-
-        if lower.startswith("vless://"):
-            uuid = urllib.parse.unquote(parsed.username or "").strip()
-            host = (parsed.hostname or "").strip("[]")
-            port = int(parsed.port or 0)
-            if not uuid or not host or not is_valid_port(port):
-                return None
-
-            encryption = qs.get("encryption") or "none"
-            if encryption in ('""', "%22%22"):
-                encryption = "none"
-
-            network = qs.get("type") or "tcp"
-            security = qs.get("security") or "none"
-
-            stream: Dict[str, Any] = {"network": network, "security": security}
-            if security == "tls":
-                stream["tlsSettings"] = {
-                    "allowInsecure": True,
-                    "serverName": qs.get("sni") or host,
-                }
-            elif security == "reality":
-                stream["realitySettings"] = {
-                    "serverName": qs.get("sni") or host,
-                    "fingerprint": qs.get("fp") or "chrome",
-                    "publicKey": qs.get("pbk") or "",
-                    "shortId": qs.get("sid") or "",
-                    "spiderX": qs.get("spx") or "/",
-                }
-
-            if network == "ws":
-                headers: Dict[str, str] = {}
-                if qs.get("host"):
-                    headers["Host"] = qs["host"]
-                stream["wsSettings"] = {
-                    "path": qs.get("path") or "/",
-                    "headers": headers,
-                }
-
-            return {
-                "protocol": "vless",
-                "settings": {
-                    "vnext": [{
-                        "address": host,
-                        "port": port,
-                        "users": [{
-                            "id": uuid,
-                            "encryption": encryption,
-                            "flow": qs.get("flow", ""),
-                            "level": 0,
-                        }],
-                    }]
-                },
-                "streamSettings": stream,
-                "tag": "proxy",
-            }
-
-        if lower.startswith("vmess://"):
-            b64_part = link[len("vmess://"):].split("#", 1)[0].strip()
-            data = json.loads(base64.urlsafe_b64decode(fix_b64_padding(b64_part)).decode("utf-8"))
-            if not isinstance(data, dict):
-                return None
-
-            host = str(data.get("add", "")).strip().strip("[]")
-            port = int(data.get("port", 0))
-            uid = str(data.get("id", "")).strip()
-            if not host or not uid or not is_valid_port(port):
-                return None
-
-            network = str(data.get("net", "tcp")).strip() or "tcp"
-            security = str(data.get("tls", "none")).strip() or "none"
-
-            stream = {"network": network, "security": security}
-            if security == "tls":
-                stream["tlsSettings"] = {
-                    "allowInsecure": True,
-                    "serverName": str(data.get("sni") or data.get("host") or host).strip(),
-                }
-            if network == "ws":
-                headers = {}
-                if data.get("host"):
-                    headers["Host"] = str(data["host"])
-                stream["wsSettings"] = {
-                    "path": str(data.get("path") or "/"),
-                    "headers": headers,
-                }
-
-            return {
-                "protocol": "vmess",
-                "settings": {
-                    "vnext": [{
-                        "address": host,
-                        "port": port,
-                        "users": [{
-                            "id": uid,
-                            "security": str(data.get("scy", "auto")),
-                            "level": 0,
-                        }],
-                    }]
-                },
-                "streamSettings": stream,
-                "tag": "proxy",
-            }
-
-        if lower.startswith("trojan://"):
-            password = urllib.parse.unquote(parsed.username or "").strip()
-            host = (parsed.hostname or "").strip("[]")
-            port = int(parsed.port or 0)
-            if not password or not host or not is_valid_port(port):
-                return None
-
-            network = qs.get("type") or "tcp"
-            security = qs.get("security") or "tls"
-            stream = {"network": network, "security": security}
-            if security == "tls":
-                stream["tlsSettings"] = {
-                    "allowInsecure": True,
-                    "serverName": qs.get("sni") or host,
-                }
-            if network == "ws":
-                headers = {}
-                if qs.get("host"):
-                    headers["Host"] = qs["host"]
-                stream["wsSettings"] = {
-                    "path": qs.get("path") or "/",
-                    "headers": headers,
-                }
-
-            return {
-                "protocol": "trojan",
-                "settings": {
-                    "servers": [{
-                        "address": host,
-                        "port": port,
-                        "password": password,
-                        "level": 0,
-                    }]
-                },
-                "streamSettings": stream,
-                "tag": "proxy",
-            }
-    except Exception:
-        return None
-    return None
-
-
-def measure_xray_ping_ms(link: str, xray_bin: str) -> Optional[float]:
-    outbound = build_xray_outbound(link)
-    if not outbound:
-        return None
-
+def measure_xray_real_ping_ms(outbound: Dict[str, Any], xray_bin: str) -> Optional[float]:
     local_port = find_free_port()
     xray_cfg = {
         "log": {"loglevel": "none"},
@@ -411,14 +464,16 @@ def measure_xray_ping_ms(link: str, xray_bin: str) -> Optional[float]:
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
         )
-        time.sleep(0.3)
+        time.sleep(0.25)
+        if proc.poll() is not None:
+            return None
 
         proxies = {
             "http": f"socks5h://127.0.0.1:{local_port}",
             "https": f"socks5h://127.0.0.1:{local_port}",
         }
         t0 = time.perf_counter()
-        resp = requests.get(TEST_URL, proxies=proxies, timeout=CONNECT_TIMEOUT + 1.0)
+        resp = requests.get(TEST_URL, proxies=proxies, timeout=CONNECT_TIMEOUT + 1.5)
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
 
         if resp.status_code in (200, 204) and elapsed_ms <= MAX_PING_MS:
@@ -443,24 +498,7 @@ def measure_xray_ping_ms(link: str, xray_bin: str) -> Optional[float]:
                 pass
 
 
-def probe_link(item: Tuple[str, str, int], xray_bin: Optional[str]) -> Optional[Tuple[str, float]]:
-    link, host, port = item
-
-    socket_ms = measure_socket_ping_ms(host, port)
-    if socket_ms is None:
-        return None
-
-    lower = link.lower()
-    if xray_bin and lower.startswith(("vless://", "vmess://", "trojan://")):
-        xray_ms = measure_xray_ping_ms(link, xray_bin)
-        if xray_ms is not None:
-            return link, xray_ms
-        return None if STRICT_XRAY_CHECK else (link, socket_ms)
-
-    return None if STRICT_XRAY_CHECK else (link, socket_ms)
-
-
-# ==================== مرحله ۳: مرتب‌سازی و ذخیره نهایی ====================
+# ==================== مرحله ۳: ذخیره خروجی ====================
 def save_healthy_configs(ranked_links: List[Tuple[str, float]], output_path: str = OUTPUT_FILE) -> None:
     tmp_path = f"{output_path}.{os.getpid()}.tmp"
     try:
@@ -479,50 +517,83 @@ def save_healthy_configs(ranked_links: List[Tuple[str, float]], output_path: str
 
 def main() -> None:
     print("=" * 60)
-    print(f"🔄 شروع فرآیند سه‌مرحله‌ای - {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
+    print(f"🔄 شروع فرآیند پالایش و تست واقعی - {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
 
     raw_links: List[str] = []
     for source in PROXY_SOURCES:
         raw_links.extend(fetch_proxies_from_source(source))
 
-    unique_raw = list(dict.fromkeys(raw_links))
+    # حذف تکراری‌ها بر اساس بدنه اصلی کانفیگ (بدون تگ انتها)
+    deduped: Dict[str, str] = {}
+    for link in raw_links:
+        key = normalize_link_key(link)
+        if key and key not in deduped:
+            deduped[key] = link
+
+    unique_raw = list(deduped.values())
     print(f"📥 لینک‌های خام یکتا: {len(unique_raw)}")
 
-    valid_structured = filter_valid_structure(unique_raw)
-    print(f"🧩 مرحله ۱ (ساختار سالم): {len(valid_structured)} لینک از {len(unique_raw)}")
+    parsed_items: List[Tuple[str, Dict[str, Any], str, int]] = []
+    for link in unique_raw:
+        built = build_xray_outbound(link)
+        if built is not None:
+            outbound, host, port = built
+            parsed_items.append((link, outbound, host, port))
 
-    xray_bin = shutil.which("xray") if USE_XRAY_IF_AVAILABLE else None
+    print(f"🧩 مرحله ۱ (ساختار و کیفیت معتبر): {len(parsed_items)} لینک از {len(unique_raw)}")
+
+    # مرحله ۲-الف: غربال سریع پورت/سوکت
+    socket_passed: List[Tuple[str, Dict[str, Any], float]] = []
+    with ThreadPoolExecutor(max_workers=MAX_WORKERS) as executor:
+        future_map = {
+            executor.submit(measure_socket_ping_ms, host, port): (link, outbound)
+            for link, outbound, host, port in parsed_items
+        }
+        for future in as_completed(future_map):
+            ms = future.result()
+            if ms is not None:
+                link, outbound = future_map[future]
+                socket_passed.append((link, outbound, ms))
+
+    socket_passed.sort(key=lambda x: x[2])
+    print(f"📡 مرحله ۲-الف (پاسخ سوکت زیر {MAX_PING_MS}ms): {len(socket_passed)} لینک")
+
+    xray_bin = shutil.which("xray")
+    final_links: List[Tuple[str, float]] = []
+
     if xray_bin:
-        print(f"🛡️ مرحله ۲: تست با Xray فعال است ({xray_bin}) | STRICT_XRAY={STRICT_XRAY_CHECK}")
-    else:
-        print("📡 مرحله ۲: تست اتصال سوکت/پینگ انجام می‌شود.")
-
-    active_links: List[Tuple[str, float]] = []
-    total = len(valid_structured)
-    done = 0
-
-    if total > 0:
-        with ThreadPoolExecutor(max_workers=MAX_WORKERS) as executor:
-            futures = [executor.submit(probe_link, item, xray_bin) for item in valid_structured]
-            for future in as_completed(futures):
+        candidates = socket_passed[:MAX_XRAY_CANDIDATES]
+        print(f"🛡️ مرحله ۲-ب: تست واقعی Xray روی {len(candidates)} کاندید سریع‌تر...")
+        with ThreadPoolExecutor(max_workers=min(MAX_WORKERS, 25)) as executor:
+            future_map = {
+                executor.submit(measure_xray_real_ping_ms, outbound, xray_bin): (link, sock_ms)
+                for link, outbound, sock_ms in candidates
+            }
+            done = 0
+            for future in as_completed(future_map):
                 done += 1
-                res = future.result()
-                if res is not None:
-                    active_links.append(res)
-                if done % 100 == 0 or done == total:
-                    print(f"⏳ پیشرفت تست: {done}/{total} | فعال تا اینجا: {len(active_links)}")
+                real_ms = future.result()
+                link, sock_ms = future_map[future]
+                if real_ms is not None:
+                    final_links.append((link, real_ms))
+                elif not STRICT_XRAY_CHECK:
+                    final_links.append((link, sock_ms + 1500.0))
 
-    active_links.sort(key=lambda pair: pair[1])
-    selected = active_links[:MAX_SAVED_CONFIGS]
+                if done % 100 == 0 or done == len(candidates):
+                    print(f"⏳ پیشرفت تست Xray: {done}/{len(candidates)} | تاییدشده واقعی: {len(final_links)}")
+    else:
+        print("⚠️ باینری Xray یافت نشد؛ فقط نتایج سوکت استفاده می‌شود.")
+        final_links = [(link, sock_ms) for link, _, sock_ms in socket_passed]
 
+    final_links.sort(key=lambda pair: pair[1])
+    selected = final_links[:MAX_SAVED_CONFIGS]
     save_healthy_configs(selected, OUTPUT_FILE)
 
-    print(f"✅ مرحله ۳: {len(selected)} کانفیگ سالم و فعال در {OUTPUT_FILE} ذخیره شد (قطع‌شده‌ها حذف شدند).")
+    print(f"✅ مرحله ۳: {len(selected)} کانفیگ واقعاً سالم در {OUTPUT_FILE} ذخیره شد.")
     if selected:
-        print(f"⚡ بهترین پینگ: {selected[0][1]} ms | بیشترین پینگ منتخب: {selected[-1][1]} ms")
+        print(f"⚡ بهترین پینگ واقعی: {selected[0][1]} ms | بیشترین پینگ منتخب: {selected[-1][1]} ms")
     else:
-        print("⚠️ هیچ کانفیگ فعالی از تست عبور نکرد؛ فایل خروجی خالی شد تا لینک‌های قطع‌شده ارسال نشوند.")
-
+        print("⚠️ هیچ کانفیگی تست واقعی را پاس نکرد؛ فایل خالی ماند تا کانفیگ بدون پینگ ارسال نشود.")
     print("=" * 60)
 
 
