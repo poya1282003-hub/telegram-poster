@@ -1,10 +1,16 @@
-name: Manual Send Only
+name: Send Telegram Message
 
 on:
+  schedule:
+    - cron: "0 * * * *"
   workflow_dispatch:
 
+concurrency:
+  group: send-telegram-v2reyonline
+  cancel-in-progress: false
+
 jobs:
-  manual-send:
+  send:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -20,7 +26,7 @@ jobs:
           python -m pip install --upgrade pip
           pip install requests jdatetime
 
-      - name: Send from texts.txt to @v2reyonline
+      - name: Send configs to @v2reyonline
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHANNEL_ID: ${{ secrets.TELEGRAM_CHANNEL_ID }}
@@ -43,19 +49,24 @@ jobs:
           tehran = datetime.now(timezone.utc) + timedelta(hours=3, minutes=30)
           hhmm = tehran.strftime("%H:%M")
           jdate = jdatetime.date.fromgregorian(year=tehran.year, month=tehran.month, day=tehran.day).strftime("%Y/%m/%d")
-          sample = "\n".join(configs[:20])
+          sample = configs[:50]
+          code_block = "```\n" + "\n".join(sample) + "\n```"
           msg = (
               f"آبدیت پروکسی هر 2 ساعت یکبار\n"
-              f"post #manual  {hhmm}  {jdate}\n\n"
-              f"{sample}\n\n"
+              f"🎯 post #manual  🕒 {hhmm}  📅 {jdate}\n\n"
+              f"{code_block}\n\n"
               f"⚡ Fresh configs drop every 2 hours — stay tuned!\n"
-              f"📦 Configs: {len(configs)}\n"
-              f"⏱ هر 2 ساعت یکبار\n"
+              f"📦 Configs: {len(sample)}\n"
               f"📢 @v2reyonline"
           )
           requests.post(
               f"https://api.telegram.org/bot{token}/sendMessage",
-              json={"chat_id": chat_id, "text": msg[:4000], "disable_web_page_preview": True},
+              json={
+                  "chat_id": chat_id,
+                  "text": msg[:4090],
+                  "parse_mode": "Markdown",
+                  "disable_web_page_preview": True,
+              },
               timeout=25,
           )
           EOF
